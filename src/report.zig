@@ -2,6 +2,7 @@
 //! A failed or truncated run stays inspectable, even when it cannot pass a gate.
 const std = @import("std");
 const common = @import("common.zig");
+const uploads = @import("upload.zig");
 const Io = std.Io;
 const Writer = Io.Writer;
 const Allocator = std.mem.Allocator;
@@ -74,6 +75,9 @@ const Phase = struct {
     attempts: ?usize = null,
     errors_by_stage: common.ErrorsByStage = .{},
     streaming: bool = false,
+    upload: ?uploads.Metadata = null,
+    bytes: ?u64 = null,
+    cpu_us_per_gib: ?f64 = null,
 
     fn errors(p: Phase) u64 {
         var count: u64 = 0;
@@ -83,6 +87,20 @@ const Phase = struct {
 
     fn healthy(p: Phase) bool {
         if (!p.ok or p.errors() != 0) return false;
+        if (p.upload) |meta| {
+            if (meta.matched and (meta.corruption_rejected != true or !eq(meta.path, "/stream-upload"))) return false;
+            if ((p.bytes orelse return false) != @as(u128, meta.body_bytes) * p.successes) return false;
+            if (meta.duration_ms == 0) return false;
+            for (uploads.cases) |case| {
+                if (!eq(p.workload, case.name)) continue;
+                if (case.size != meta.file_bytes or case.bodyLen() != meta.body_bytes) return false;
+                break;
+            } else return false;
+            if ((meta.duration_ms == null) == (meta.requests_per_client == null)) return false;
+            if (meta.requests_per_client) |n| {
+                if (@as(u128, n) * p.clients != p.successes) return false;
+            }
+        }
         if (p.scheduled_requests > 0 and p.successes != p.scheduled_requests) return false;
         return snapshot(p.phase) or (p.successes != 0 and p.rps > 0);
     }
@@ -107,6 +125,7 @@ const Summary = struct {
     cpu_us_per_req: ?Ratio = null,
     notes: Text = "",
     order_sensitive: bool = false,
+    matched_uploads: bool = false,
 };
 
 const Cycle = struct {
@@ -210,6 +229,7 @@ const Series = struct {
     duplicate: bool = false,
     highest: usize = 0,
     expected: ?usize = null,
+    matched_uploads: bool = false,
 
     fn complete(s: Series, expected: usize) bool {
         return !s.duplicate and s.ids.count() == expected and s.highest < expected and
@@ -243,7 +263,7 @@ const Data = struct {
 
     fn addPhase(d: *Data, a: Allocator, p: Phase) !void {
         if (!labelSafe(p.build) or !labelSafe(p.workload) or !labelSafe(p.phase) or !number(p.rps) or
-            !number(p.elapsed_ms) or !number(p.cpu_us_per_req orelse 0)) return error.InvalidRecord;
+            !number(p.elapsed_ms) or !number(p.cpu_us_per_req orelse 0) or !number(p.cpu_us_per_gib orelse 0)) return error.InvalidRecord;
         if (d.phases.items.len > 0) {
             const first = d.phases.items[0];
             if (first.paired != p.paired or first.scenario_count != p.scenario_count or
@@ -254,8 +274,10 @@ const Data = struct {
         if (!p.healthy()) d.failed_phases += 1;
         if (eq(p.phase, "warmup")) return;
         const entry = try d.series.getOrPut(a, try key(a, p.build, p.workload, p.phase));
-        if (!entry.found_existing) entry.value_ptr.* = .{ .expected = p.pairs_total };
+        const matched = p.upload != null and p.upload.?.matched;
+        if (!entry.found_existing) entry.value_ptr.* = .{ .expected = p.pairs_total, .matched_uploads = matched };
         const s = entry.value_ptr;
+        if (s.matched_uploads != matched) d.gap = "Mixed upload validation modes";
         if ((try s.ids.getOrPut(a, p.paired_run_id)).found_existing) s.duplicate = true;
         s.failed = s.failed or !p.healthy();
         s.highest = @max(s.highest, p.paired_run_id);
@@ -308,11 +330,18 @@ const Data = struct {
             return .failed;
         }
         if (snapshot(s.phase) or eq(s.phase, "warmup")) return .observed;
+        if ((base != null and base.?.matched_uploads != s.matched_uploads) or
+            (cand != null and cand.?.matched_uploads != s.matched_uploads))
+        {
+            row.reason = "Mismatched upload validation";
+            return .incomplete;
+        }
         // The fixture omits the larger streaming uploads for targets without
         // streaming support, but emits a summary for every workload key.
-        if (eq(s.notes, "unsupported") or (base == null and cand != null and s.valid_pairs == 0 and
+        const missing_legacy_upload = base == null and cand != null and s.valid_pairs == 0 and
             !(d.builds.get(s.baseline_build) orelse true) and
-            (eq(s.workload, "stream_upload_1m") or eq(s.workload, "stream_upload_16m")))) return .unsupported;
+            (eq(s.workload, "stream_upload_1m") or eq(s.workload, "stream_upload_16m"));
+        if (!s.matched_uploads and (eq(s.notes, "unsupported") or missing_legacy_upload)) return .unsupported;
         if (base == null or cand == null or s.valid_pairs != s.pairs_total or
             !base.?.complete(s.pairs_total) or !cand.?.complete(s.pairs_total) or
             s.rps.pairs != s.pairs_total or s.p99_us.pairs != s.pairs_total)
@@ -551,6 +580,7 @@ fn renderComparisons(w: *Writer, d: *const Data) !void {
         try workloadCell(w, s.workload, s.phase, s.baseline_build);
         try w.writeAll(" → ");
         try escape(w, s.candidate_build);
+        if (s.matched_uploads) try w.writeAll(" · matched uploads");
         try w.print("</small></th><td>{d} / {d}</td>", .{ s.valid_pairs, s.pairs_total });
         if (row.verdict == .unsupported or row.verdict == .incomplete or row.verdict == .failed) {
             try w.writeAll("<td colspan='3'>No reliable comparison</td>");
@@ -597,6 +627,10 @@ fn renderPhases(w: *Writer, d: *const Data, collapse: bool) !void {
             try escape(w, p.scheduler);
         }
         if (p.offered_rps != 0) try w.print(" · {d} req/s offered", .{p.offered_rps});
+        if (p.upload) |meta| {
+            if (meta.matched) try w.writeAll(" · matched upload");
+            try w.print(" · {d} KiB file", .{meta.file_bytes / 1024});
+        }
         try w.print("</small></th><td>{d}", .{p.paired_run_id});
         if (p.order_index) |idx| try w.print("<small>Order {d}</small>", .{idx +| 1});
         try w.print("</td><td>{d}</td><td>{d}", .{ p.clients, p.successes });
@@ -611,6 +645,7 @@ fn renderPhases(w: *Writer, d: *const Data, collapse: bool) !void {
             try meter(w, @floatFromInt(p.latency_us.p99), @floatFromInt(d.max_p99), true);
             try w.writeAll("</td>");
             if (p.cpu_us_per_req) |cpu| try w.print("<td>{d:.2}", .{cpu}) else try w.writeAll("<td>—");
+            if (p.upload != null and p.cpu_us_per_gib != null) try w.print("<small>{d:.0} µs/GiB</small>", .{p.cpu_us_per_gib.?});
             if (p.client_cpu_us) |cpu| try w.print("<small>Client {d:.2} ms</small>", .{@as(f64, @floatFromInt(cpu)) / 1000});
             try w.writeAll("</td>");
         }
@@ -917,6 +952,51 @@ test "unavailable streaming targets and idle resource snapshots do not create re
     try t.expectEqual(Verdict.observed, d.comparisons.items[0].verdict);
     try t.expectEqual(Verdict.unsupported, d.comparisons.items[1].verdict);
     try t.expectEqual(0, d.passes);
+}
+
+test "matched uploads require the probe, byte counts and both measurements" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const case = uploads.cases[1];
+    var p = good_phase;
+    p.workload = case.name;
+    p.clients = 4;
+    p.bytes = p.successes * case.bodyLen();
+    p.upload = .{
+        .matched = true,
+        .corruption_rejected = true,
+        .file_bytes = case.size,
+        .body_bytes = case.bodyLen(),
+        .path = "/stream-upload",
+        .duration_ms = null,
+        .requests_per_client = 3,
+    };
+    try t.expect(p.healthy());
+    p.bytes.? -= 1;
+    try t.expect(!p.healthy());
+    p.bytes.? += 1;
+    p.upload.?.corruption_rejected = false;
+    try t.expect(!p.healthy());
+    p.upload.?.corruption_rejected = true;
+    p.upload.?.duration_ms = 100;
+    try t.expect(!p.healthy());
+    p.upload.?.requests_per_client = null;
+    try t.expect(p.healthy());
+    var input: Writer.Allocating = .init(a);
+    try record(&input.writer, p);
+    var other = good_phase;
+    other.build = "baseline";
+    try record(&input.writer, other);
+    var s = good_summary;
+    s.workload = case.name;
+    s.matched_uploads = true;
+    s.valid_pairs = 0;
+    s.rps = .{};
+    s.p99_us = .{};
+    try record(&input.writer, s);
+    const d = try Data.analyze(a, input.written(), .{});
+    try t.expectEqual(Verdict.incomplete, d.comparisons.items[0].verdict);
 }
 
 test "soak cycle and summary must both be healthy" {

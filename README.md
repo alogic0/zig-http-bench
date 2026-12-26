@@ -194,6 +194,42 @@ order for historical compatibility. Their TIME_WAIT ceiling applies before
 each build, and their legacy phase counts cover IPv4 loopback traffic.
 The soak requires the fixture's metrics and upgrade endpoints.
 
+### Compare multipart uploads
+
+Use `--suite uploads` for multipart transfers alone. The `streaming` suite
+already includes these uploads. Add `--matched-uploads` when all fixtures
+implement the byte-checking `POST /stream-upload` route.
+
+```sh
+"$bench" bench --candidate-bin "$fixtures/fixture-server" \
+  --httpz-bin "$fixtures/fixture-httpz" --candidate-scheduler epoll \
+  --suite uploads --matched-uploads --pairs 6 --order alternating \
+  --stream-duration-ms 1000 > uploads.ndjson
+"$bench" check uploads.ndjson --strict
+"$bench" report uploads.ndjson --html uploads.html
+```
+
+Each target receives the same multipart files of 64 KiB, 1 MiB and 16 MiB.
+The driver first sends a corrupt 64 KiB file to a separate process for
+each target and requires HTTP 400. Each measured size uses a fresh process,
+one warmup request and four keep-alive clients. Valid uploads must return
+HTTP 200 with exactly `ok`, `ok:1048576` and `ok:16777216`, respectively.
+Failed checks on either side leave failed records and a nonzero exit.
+To compare a second server revision, add `--baseline-bin PATH`. Matched
+uploads use the same route independently of `--baseline-streaming`.
+
+With `--suite uploads`, `--duration-ms` also sets the upload duration
+when `--stream-duration-ms` is omitted. Without a duration, fixed request
+counts apply. Each upload phase's `upload` object records the file and
+body sizes, route, validation mode, probe result and measurement limits.
+`bytes` and `cpu_us_per_gib` count successful multipart bodies including
+the framing. Paired summaries include CPU per GiB and `matched_uploads`.
+
+Without `--matched-uploads`, older buffered fixtures keep their 64 KiB
+`/upload` route, which checks length alone. Larger uploads run only on
+streaming targets. The legacy `streaming` suite keeps fixed upload counts.
+Choose matched mode for comparisons where validation costs matter.
+
 ## Inspect raw results
 
 ```sh

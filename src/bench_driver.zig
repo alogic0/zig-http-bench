@@ -4,12 +4,12 @@ const std = @import("std");
 const builtin = @import("builtin");
 const common = @import("common.zig");
 const order = @import("order.zig");
+const upload = @import("upload.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const multipart_header = "--bench\r\nContent-Disposition: form-data; name=\"file\"; filename=\"test.csv\"\r\n\r\n";
 const multipart_file: [65536]u8 = @splat('x');
-const multipart_body = multipart_header ++ multipart_file ++ "\r\n--bench--\r\n";
+const multipart_body = upload.header ++ multipart_file ++ upload.trailer;
 
 const req_healthz_ka = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n";
 const req_healthz_close = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
@@ -28,6 +28,7 @@ const SuiteFlags = struct {
     offered: bool = false,
     edge: bool = false,
     streaming: bool = false,
+    uploads: bool = false,
 
     fn enableAllDefault() SuiteFlags {
         return .{ .core = true, .idle = true, .mixed = true };
@@ -70,6 +71,8 @@ const SuiteFlags = struct {
                 flags.edge = true;
             } else if (std.mem.eql(u8, tok, "streaming")) {
                 flags.streaming = true;
+            } else if (std.mem.eql(u8, tok, "uploads")) {
+                flags.uploads = true;
             } else {
                 return error.UnknownSuite;
             }
@@ -93,6 +96,8 @@ const Config = struct {
     baseline_streaming: bool = false,
     baseline_stream_window: usize = 0,
     stream_duration_ms: u64 = 0,
+    matched_uploads: bool = false,
+    upload_duration_ms: ?u64 = null,
     revision: ?[]const u8 = null,
     seed: u64 = 0x2026_1226,
     pairs: usize = 3,
@@ -126,6 +131,7 @@ const BuildTarget = struct {
     hot_wait_ms: ?u32 = null,
     streaming: bool = false,
     stream_window: usize = 0,
+    corruption_rejected: ?bool = null,
 };
 
 const PhaseRecord = struct {
@@ -140,6 +146,7 @@ const PhaseRecord = struct {
     hot_wait_ms: ?u32 = null,
     stream_window: usize = 0,
     streaming: bool = false,
+    upload: ?upload.Metadata = null,
     offered_rps: u64 = 0,
     scheduled_requests: u64 = 0,
     workload: []const u8,
@@ -194,6 +201,8 @@ const SummaryRecord = struct {
     candidate_failures: usize,
     rps: common.RatioStats,
     cpu_us_per_req: common.RatioStats,
+    matched_uploads: bool,
+    cpu_us_per_gib: ?common.RatioStats,
     p99_us: common.RatioStats,
     ttfb_p99_us: ?common.RatioStats,
     rss_kib: common.RatioStats,
@@ -237,6 +246,7 @@ const Driver = struct {
     owned_strings: std.ArrayList([]u8) = .empty,
     candidate_unexpected_errors: u64 = 0,
     baseline_errors: u64 = 0,
+    matched_upload_failed: bool = false,
 
     fn deinit(self: *Driver) void {
         self.samples.deinit(self.gpa);
@@ -271,6 +281,10 @@ const Driver = struct {
         rec.hot_wait_ms = target.hot_wait_ms;
         rec.stream_window = target.stream_window;
         rec.streaming = target.streaming;
+        if (rec.upload) |meta| {
+            if (meta.matched) rec.streaming = !target.is_httpz;
+            if (!rec.ok and meta.matched) self.matched_upload_failed = true;
+        }
         self.out.emit(self.gpa, rec);
         if (!std.mem.eql(u8, rec.phase, "warmup")) {
             self.samples.append(self.gpa, .{
@@ -368,7 +382,7 @@ const Driver = struct {
             const req_ms = @max(header_ms, body_ms);
             const req_str = std.fmt.bufPrint(&hdr_buf, "{d}", .{req_ms}) catch unreachable;
             try argv.append(self.gpa, "--threads");
-            try argv.append(self.gpa, "32");
+            try argv.append(self.gpa, try std.fmt.bufPrint(&wk_buf, "{d}", .{target.workers}));
             try argv.append(self.gpa, "--request-ms");
             try argv.append(self.gpa, req_str);
             try argv.append(self.gpa, "--max-conn");
@@ -661,7 +675,11 @@ fn runWorkloadPhase(
 
 fn emitSpawnFailure(driver: *Driver, target: BuildTarget, workload: []const u8, phase: []const u8, pair_id: usize, err: anyerror) void {
     common.logStderr(driver.io, "[error] failed to spawn build={s} for workload={s}: {s}\n", .{ target.name, workload, @errorName(err) });
-    driver.emitPhase(target, .{
+    driver.emitPhase(target, failedPhase(driver, target, workload, phase, pair_id));
+}
+
+fn failedPhase(driver: *Driver, target: BuildTarget, workload: []const u8, phase: []const u8, pair_id: usize) PhaseRecord {
+    return .{
         .revision = driver.revision,
         .build = target.name,
         .mode = target.mode,
@@ -689,7 +707,7 @@ fn emitSpawnFailure(driver: *Driver, target: BuildTarget, workload: []const u8, 
         .reuse_verified = false,
         .time_wait = common.countTimeWait(driver.io, driver.gpa),
         .ok = false,
-    });
+    };
 }
 
 fn runCoreSuiteForTarget(driver: *Driver, target: BuildTarget, pair_id: usize) void {
@@ -1365,7 +1383,7 @@ fn verifyPostTransferRecovery(io: Io, gpa: Allocator, srv: *common.ManagedServer
     return res.ok;
 }
 
-fn runStreamingSuiteForTarget(driver: *Driver, target: BuildTarget, pair_id: usize) void {
+fn runStreamingDownloads(driver: *Driver, target: BuildTarget, pair_id: usize) void {
     const clients: usize = 4;
     const stream_cases = [_]struct {
         name: []const u8,
@@ -1469,87 +1487,75 @@ fn runStreamingSuiteForTarget(driver: *Driver, target: BuildTarget, pair_id: usi
         }
         driver.emitPhase(target, meas);
     }
+}
 
-    // Streaming multipart upload (64 KiB paired against httpz /upload; 1 MiB & 16 MiB on candidate /stream-upload).
-    {
-        var srv = driver.spawnBuild(target, 5000, driver.cfg.max_conn, 5000, 30000, 30000) catch |err| {
-            emitSpawnFailure(driver, target, "stream_upload_64k", "measure", pair_id, err);
-            return;
-        };
-        defer srv.stop(driver.io);
+fn checkUploadFixture(driver: *Driver, target: BuildTarget) !void {
+    var srv = try driver.spawnBuild(target, 5000, driver.cfg.max_conn, 5000, 30000, 30000);
+    defer srv.stop(driver.io);
+    try upload.checkCorruption(driver.io, driver.gpa, srv.port);
+}
 
-        const stream_mp_head_64k = std.fmt.comptimePrint(
-            "POST /stream-upload HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nContent-Type: multipart/form-data; boundary=bench\r\nContent-Length: {d}\r\n\r\n",
-            .{multipart_body.len},
-        );
-        const spec64 = WorkloadSpec{
-            .name = "stream_upload_64k",
-            .req_headers = if (target.streaming) stream_mp_head_64k else multipart_req_head,
-            .req_body = multipart_body,
-            .expected = .{ .exact = "ok" },
-            .keep_alive = true,
-            .timeout_ms = 30000,
-        };
-        driver.emitPhase(target, runWorkloadPhase(driver, target, &srv, spec64, "warmup", pair_id, 1, 0, null, 1, 0));
-        const n64: usize = if (driver.cfg.quick) 15 else 60;
-        var meas64 = runWorkloadPhase(driver, target, &srv, spec64, "measure", pair_id, clients, 0, null, n64, 0);
-        // Count uploaded payload bytes for throughput/CPU-per-GiB reporting.
-        meas64.bytes = meas64.successes * @as(u64, multipart_body.len);
-        const gib64 = @as(f64, @floatFromInt(meas64.bytes)) / (1024.0 * 1024.0 * 1024.0);
-        meas64.cpu_us_per_gib = if (gib64 > 0) @as(f64, @floatFromInt(meas64.server_cpu_us)) / gib64 else 0;
-        if (meas64.ok and !verifyPostTransferRecovery(driver.io, driver.gpa, &srv)) {
-            meas64.ok = false;
-            meas64.errors_by_stage.reuse += 1;
-        }
-        driver.emitPhase(target, meas64);
+fn setUploadStats(rec: *PhaseRecord, meta: upload.Metadata) void {
+    rec.upload = meta;
+    // Use the body of each accepted request, including its multipart framing.
+    rec.bytes = rec.successes * @as(u64, meta.body_bytes);
+    const gib = @as(f64, @floatFromInt(rec.bytes)) / (1024.0 * 1024.0 * 1024.0);
+    rec.cpu_us_per_gib = if (gib > 0) @as(f64, @floatFromInt(rec.server_cpu_us)) / gib else 0;
+}
+
+fn runUpload(driver: *Driver, target: BuildTarget, pair_id: usize, case: upload.Case, meta: upload.Metadata) !void {
+    if (meta.matched and meta.corruption_rejected != true) return error.FailedCorruptionCheck;
+    const body = try case.makeBody(driver.gpa);
+    defer driver.gpa.free(body);
+    var headers: [256]u8 = undefined;
+    const spec = WorkloadSpec{
+        .name = case.name,
+        .req_headers = case.request(&headers, meta.path),
+        .req_body = body,
+        .expected = .{ .exact = case.expected },
+        .timeout_ms = 30000,
+    };
+    var srv = try driver.spawnBuild(target, 5000, driver.cfg.max_conn, 5000, 30000, 30000);
+    defer srv.stop(driver.io);
+
+    var warm = runWorkloadPhase(driver, target, &srv, spec, "warmup", pair_id, 1, 0, null, 1, 0);
+    var warm_meta = meta;
+    warm_meta.duration_ms = null;
+    warm_meta.requests_per_client = 1;
+    setUploadStats(&warm, warm_meta);
+    driver.emitPhase(target, warm);
+    if (!warm.ok) return error.UploadWarmupFailed;
+
+    var meas = runWorkloadPhase(driver, target, &srv, spec, "measure", pair_id, 4, 0, meta.duration_ms, meta.requests_per_client, 0);
+    setUploadStats(&meas, meta);
+    if (meas.ok and !verifyPostTransferRecovery(driver.io, driver.gpa, &srv)) {
+        meas.ok = false;
+        meas.errors_by_stage.reuse += 1;
     }
+    driver.emitPhase(target, meas);
+}
 
-    if (target.streaming) {
-        const upload_sizes = [_]struct { name: []const u8, size: usize, expected: []const u8, quick_n: usize, default_n: usize }{
-            .{ .name = "stream_upload_1m", .size = 1024 * 1024, .expected = "ok:1048576", .quick_n = 4, .default_n = 12 },
-            .{ .name = "stream_upload_16m", .size = 16 * 1024 * 1024, .expected = "ok:16777216", .quick_n = 2, .default_n = 3 },
+fn runUploads(driver: *Driver, target: BuildTarget, pair_id: usize) void {
+    const cfg = driver.cfg;
+    for (upload.cases) |case| {
+        const path = case.route(target.streaming, cfg.matched_uploads) orelse continue;
+        const meta = upload.Metadata{
+            .path = path,
+            .file_bytes = case.size,
+            .body_bytes = case.bodyLen(),
+            .matched = cfg.matched_uploads,
+            .corruption_rejected = target.corruption_rejected,
+            .duration_ms = cfg.upload_duration_ms,
+            .requests_per_client = if (cfg.upload_duration_ms != null) null else if (cfg.quick) case.quick_n else case.default_n,
         };
-        const mp_tail = "\r\n--bench--\r\n";
-        for (upload_sizes) |us| {
-            const body = driver.gpa.alloc(u8, multipart_header.len + us.size + mp_tail.len) catch continue;
-            defer driver.gpa.free(body);
-            @memcpy(body[0..multipart_header.len], multipart_header);
-            @memset(body[multipart_header.len .. multipart_header.len + us.size], 'x');
-            @memcpy(body[multipart_header.len + us.size ..], mp_tail);
-
-            var hdr_buf: [256]u8 = undefined;
-            const req_hdr = std.fmt.bufPrint(
-                &hdr_buf,
-                "POST /stream-upload HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nContent-Type: multipart/form-data; boundary=bench\r\nContent-Length: {d}\r\n\r\n",
-                .{body.len},
-            ) catch continue;
-
-            var srv = driver.spawnBuild(target, 5000, driver.cfg.max_conn, 5000, 30000, 30000) catch |err| {
-                emitSpawnFailure(driver, target, us.name, "measure", pair_id, err);
-                continue;
-            };
-            defer srv.stop(driver.io);
-
-            const spec = WorkloadSpec{
-                .name = us.name,
-                .req_headers = req_hdr,
-                .req_body = body,
-                .expected = .{ .exact = us.expected },
-                .keep_alive = true,
-                .timeout_ms = 30000,
-            };
-            driver.emitPhase(target, runWorkloadPhase(driver, target, &srv, spec, "warmup", pair_id, 1, 0, null, 1, 0));
-            const n = if (driver.cfg.quick) us.quick_n else us.default_n;
-            var meas = runWorkloadPhase(driver, target, &srv, spec, "measure", pair_id, clients, 0, null, n, 0);
-            meas.bytes = meas.successes * @as(u64, body.len);
-            const gib = @as(f64, @floatFromInt(meas.bytes)) / (1024.0 * 1024.0 * 1024.0);
-            meas.cpu_us_per_gib = if (gib > 0) @as(f64, @floatFromInt(meas.server_cpu_us)) / gib else 0;
-            if (meas.ok and !verifyPostTransferRecovery(driver.io, driver.gpa, &srv)) {
-                meas.ok = false;
-                meas.errors_by_stage.reuse += 1;
-            }
-            driver.emitPhase(target, meas);
-        }
+        runUpload(driver, target, pair_id, case, meta) catch |err| {
+            common.logStderr(driver.io, "[error] build={s} upload={s} pair={d}: {s}\n", .{ target.name, case.name, pair_id, @errorName(err) });
+            var failed = failedPhase(driver, target, case.name, "measure", pair_id);
+            if (err == error.FailedCorruptionCheck or err == error.UploadWarmupFailed)
+                failed.errors_by_stage = .{ .body = 1 };
+            failed.upload = meta;
+            driver.emitPhase(target, failed);
+        };
     }
 }
 
@@ -1706,6 +1712,11 @@ fn emitSummariesAndTables(driver: *Driver, suites: SuiteFlags, base_name: []cons
             collectPairedMetric(driver, base_name, "candidate", k.workload, k.phase, "ttfb_p99_us", 1.05, @as(u64, idx) * 17 + 6, &b_fails, &c_fails, &pairs_total)
         else
             null;
+        const is_upload = std.mem.startsWith(u8, k.workload, "stream_upload_");
+        const cpu_gib_s = if (is_upload)
+            collectPairedMetric(driver, base_name, "candidate", k.workload, k.phase, "cpu_us_per_gib", 1.0, @as(u64, idx) * 17 + 2, &b_fails, &c_fails, &pairs_total)
+        else
+            null;
 
         const effect = try orderEffect(driver, k, base_name);
         if (effect.sensitive) common.logStderr(io, "[warn] {s}/{s} vs {s} depends on run order\n", .{ k.workload, k.phase, base_name });
@@ -1740,6 +1751,8 @@ fn emitSummariesAndTables(driver: *Driver, suites: SuiteFlags, base_name: []cons
             .candidate_failures = c_fails,
             .rps = rps_s,
             .cpu_us_per_req = cpu_s,
+            .matched_uploads = is_upload and driver.cfg.matched_uploads,
+            .cpu_us_per_gib = cpu_gib_s,
             .p99_us = p99_s,
             .ttfb_p99_us = ttfb_s,
             .rss_kib = rss_s,
@@ -1866,7 +1879,7 @@ fn emitSummariesAndTables(driver: *Driver, suites: SuiteFlags, base_name: []cons
     }
 
     // Dedicated Streaming table with TTFB, completion p99, MiB/s, CPU/GiB, RSS and Peak RSS.
-    if (suites.streaming) {
+    if (suites.streaming or suites.uploads) {
         common.logStderr(io, "\n### Streaming suite ({s} -> candidate[{s}/{s}], window={d})\n\n", .{
             base_name, driver.cfg.candidate_mode, driver.cfg.candidate_scheduler, driver.cfg.candidate_stream_window,
         });
@@ -2034,6 +2047,8 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
             cfg.baseline_workers = try std.fmt.parseInt(usize, try nextArg(&args, arg), 10);
         } else if (std.mem.eql(u8, arg, "--baseline-streaming")) {
             cfg.baseline_streaming = true;
+        } else if (std.mem.eql(u8, arg, "--matched-uploads")) {
+            cfg.matched_uploads = true;
         } else if (std.mem.eql(u8, arg, "--baseline-stream-window")) {
             cfg.baseline_stream_window = try std.fmt.parseInt(usize, try nextArg(&args, arg), 10);
         } else if (std.mem.eql(u8, arg, "--stream-duration-ms")) {
@@ -2104,8 +2119,19 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
 
     if (cfg.pairs == 0 or cfg.pairs > 1000 or cfg.offered_clients == 0 or cfg.offered_clients > 1024 or
         cfg.duration_ms > 86_400_000 or cfg.stream_duration_ms > 86_400_000 or
-        !(suites.core or suites.idle or suites.sweep or suites.mixed or suites.offered or suites.edge or suites.streaming))
+        !(suites.core or suites.idle or suites.sweep or suites.mixed or suites.offered or suites.edge or suites.streaming or suites.uploads))
         return error.InvalidArgument;
+    if (cfg.matched_uploads and !suites.streaming and !suites.uploads) {
+        common.logStderr(io, "--matched-uploads requires --suite uploads, --suite streaming or --full\n", .{});
+        return error.InvalidArgument;
+    }
+    // Preserve the historical fixed upload counts for the legacy streaming suite.
+    if (cfg.stream_duration_ms != 0 and (cfg.matched_uploads or suites.uploads)) {
+        cfg.upload_duration_ms = cfg.stream_duration_ms;
+    } else if (suites.uploads and cfg.duration_set) {
+        if (cfg.duration_ms == 0) return error.InvalidArgument;
+        cfg.upload_duration_ms = cfg.duration_ms;
+    }
     _ = try Offered.count(cfg.offered_rate, if (cfg.quick) 500 else cfg.duration_ms);
 
     const cand_bin = cfg.candidate_bin orelse {
@@ -2127,6 +2153,7 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
             .is_httpz = true,
             .mode = "httpz",
             .scheduler = "httpz",
+            .workers = 32,
         });
     }
     if (cfg.baseline_bin) |bb| {
@@ -2168,6 +2195,16 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
 
     const plan = try order.schedule(gpa, targets.items.len, cfg.pairs, cfg.seed, cfg.randomized);
     defer gpa.free(plan);
+    if (cfg.matched_uploads) {
+        for (targets.items) |*target| {
+            checkUploadFixture(&driver, target.*) catch |err| {
+                common.logStderr(io, "[error] {s} failed the matched upload precheck: {s}\n", .{ target.name, @errorName(err) });
+                target.corruption_rejected = false;
+                continue;
+            };
+            target.corruption_rejected = true;
+        }
+    }
     for (plan, 0..) |positions, pair_id| {
         for (positions[0..targets.items.len], 0..) |idx, step| {
             if (cfg.cooldown_ms != 0 and (pair_id != 0 or step != 0))
@@ -2182,7 +2219,8 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
             if (suites.mixed) runMixedSuiteForTarget(&driver, target, pair_id);
             if (suites.offered) runOfferedSuiteForTarget(&driver, target, pair_id);
             if (suites.edge) runEdgeSuiteForTarget(&driver, target, pair_id);
-            if (suites.streaming) runStreamingSuiteForTarget(&driver, target, pair_id);
+            if (suites.streaming) runStreamingDownloads(&driver, target, pair_id);
+            if (suites.streaming or suites.uploads) runUploads(&driver, target, pair_id);
         }
     }
 
@@ -2193,6 +2231,7 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
     if (cfg.httpz_bin == null and cfg.baseline_bin == null) try emitSummariesAndTables(&driver, suites, "candidate");
 
     if (driver.out.failed) return error.OutputFailed;
+    if (driver.matched_upload_failed) return error.MatchedUploadFailed;
     if (driver.candidate_unexpected_errors > 0) {
         common.logStderr(io, "[FAIL] candidate recorded {d} unexpected errors (baseline errors retained: {d})\n", .{
             driver.candidate_unexpected_errors, driver.baseline_errors,

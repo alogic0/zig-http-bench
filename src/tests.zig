@@ -10,6 +10,7 @@ test {
     _ = @import("endpoint.zig");
     _ = @import("scenario.zig");
     _ = @import("report.zig");
+    _ = @import("upload.zig");
 }
 
 test "the bounded latency reservoir covers early and late samples" {
@@ -49,6 +50,39 @@ fn invoke(a: std.mem.Allocator, dir: Io.Dir, argv: []const []const u8, expected:
     try t.expect(std.mem.indexOf(u8, result.stderr, "secret-test-token") == null);
     try t.expect(std.mem.indexOf(u8, result.stdout, "secret-test-token") == null);
     return result.stdout;
+}
+
+test "matched fixture failures retain all three sizes and cannot pass check" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const cli = try Io.Dir.cwd().realPathFileAlloc(t.io, @import("bins").cli, a);
+    _ = try invoke(a, tmp.dir, &.{ cli, "bench", "--suite", "core", "--matched-uploads" }, 2);
+    const data = try invoke(a, tmp.dir, &.{
+        cli,               "bench",            "--suite",     "uploads",         "--matched-uploads", "--quick", "--duration-ms", "25",
+        "--candidate-bin", "./missing-server", "--httpz-bin", "./missing-httpz",
+    }, 1);
+    const upload = @import("upload.zig");
+    var lines = std.mem.tokenizeScalar(u8, data, '\n');
+    for ([_][]const u8{ "httpz", "candidate" }) |build| {
+        for (upload.cases) |case| {
+            const phase = try std.json.parseFromSliceLeaky(struct {
+                ok: bool,
+                build: []const u8,
+                workload: []const u8,
+                upload: upload.Metadata,
+            }, a, lines.next() orelse return error.NoPhase, .{ .ignore_unknown_fields = true });
+            try t.expectEqualStrings(case.name, phase.workload);
+            try t.expectEqualStrings(build, phase.build);
+            try t.expect(!phase.ok and phase.upload.matched and phase.upload.corruption_rejected == false);
+            try t.expectEqual(case.size, phase.upload.file_bytes);
+            try t.expectEqual(25, phase.upload.duration_ms.?);
+        }
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "failed.ndjson", .data = data });
+    _ = try invoke(a, tmp.dir, &.{ cli, "check", "failed.ndjson" }, 1);
 }
 
 test "CLI exercises real sockets, request pacing, reports, failure exits and private headers" {

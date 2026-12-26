@@ -48,7 +48,7 @@ fn commandHelp(cmd: Text) !Text {
     if (eq(cmd, "bench")) return
     \\zig-http-bench bench --candidate-bin FIXTURE [options]
     \\  --baseline-bin FIXTURE  --httpz-bin FIXTURE  --revision LABEL
-    \\  --suite core,idle,sweep,mixed,offered,edge,streaming
+    \\  --suite core,idle,sweep,mixed,offered,edge,streaming,uploads
     \\  --quick  --full  --sustained-churn  --pairs N  --duration-ms N
     \\  --order alternating|randomized  --seed N  --cooldown-ms N
     \\  --max-time-wait N  --settle-timeout-ms N
@@ -56,6 +56,8 @@ fn commandHelp(cmd: Text) !Text {
     \\  --candidate-workers N  --candidate-hot-wait-ms N  --candidate-stream-window N
     \\  --baseline-mode MODE  --baseline-scheduler threaded|epoll  --baseline-workers N
     \\  --baseline-streaming  --baseline-stream-window N  --stream-duration-ms N
+    \\  --matched-uploads   Check /stream-upload on every build at 64 KiB, 1 MiB, 16 MiB
+    \\                      Use with --suite uploads (or streaming). Time with --stream-duration-ms.
     \\  --rate N  --offered-clients N  --max-conn N  --metrics 0|1
     \\  --idle-ms N  --idle-wait-ms N  --idle-peers N
     \\Use the zig-http-server fixture executables. For an HTTP URL use 'run'.

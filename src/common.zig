@@ -1,0 +1,1175 @@
+//! Shared Linux procfs instrumentation, process management, HTTP/1.1 keep-alive client,
+//! latency histograms, deterministic bootstrap statistics, and NDJSON output helpers.
+const std = @import("std");
+const linux = std.os.linux;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Stream = Io.net.Stream;
+
+pub const ErrorsByStage = struct {
+    connect: u64 = 0,
+    write: u64 = 0,
+    read_head: u64 = 0,
+    status: u64 = 0,
+    body: u64 = 0,
+    reuse: u64 = 0,
+    timeout: u64 = 0,
+
+    pub fn total(self: ErrorsByStage) u64 {
+        return self.connect + self.write + self.read_head + self.status + self.body + self.reuse + self.timeout;
+    }
+
+    pub fn add(self: *ErrorsByStage, other: ErrorsByStage) void {
+        self.connect += other.connect;
+        self.write += other.write;
+        self.read_head += other.read_head;
+        self.status += other.status;
+        self.body += other.body;
+        self.reuse += other.reuse;
+        self.timeout += other.timeout;
+    }
+};
+
+pub const LatencySummary = struct {
+    p50: u64 = 0,
+    p95: u64 = 0,
+    p99: u64 = 0,
+    max: u64 = 0,
+    count: u64 = 0,
+    log2_buckets: [32]u64 = @splat(0),
+};
+
+pub const LatencyRecorder = struct {
+    samples: std.ArrayList(u64) = .empty,
+    buckets: [32]u64 = @splat(0),
+    max_us: u64 = 0,
+    count: u64 = 0,
+    max_stored_samples: usize = 250_000,
+
+    pub fn deinit(self: *LatencyRecorder, gpa: Allocator) void {
+        self.samples.deinit(gpa);
+    }
+
+    pub fn record(self: *LatencyRecorder, gpa: Allocator, us: u64) void {
+        self.count += 1;
+        if (us > self.max_us) self.max_us = us;
+        const b = bucketIndex(us);
+        self.buckets[b] += 1;
+        if (self.samples.items.len < self.max_stored_samples) {
+            self.samples.append(gpa, us) catch {};
+        } else {
+            // Deterministic stride replacement so long 30s runs keep bounded memory
+            // while preserving representative distribution across the entire phase.
+            const idx = @as(usize, @intCast(self.count % self.max_stored_samples));
+            self.samples.items[idx] = us;
+        }
+    }
+
+    pub fn mergeFrom(self: *LatencyRecorder, gpa: Allocator, other: *const LatencyRecorder) void {
+        self.count += other.count;
+        if (other.max_us > self.max_us) self.max_us = other.max_us;
+        for (0..32) |i| self.buckets[i] += other.buckets[i];
+        if (other.samples.items.len > 0) {
+            self.samples.appendSlice(gpa, other.samples.items) catch {};
+        }
+    }
+
+    pub fn summarize(self: *LatencyRecorder) LatencySummary {
+        if (self.count == 0) return .{};
+        var out = LatencySummary{
+            .max = self.max_us,
+            .count = self.count,
+            .log2_buckets = self.buckets,
+        };
+        if (self.samples.items.len > 0) {
+            std.mem.sort(u64, self.samples.items, {}, std.sort.asc(u64));
+            const n = self.samples.items.len;
+            out.p50 = self.samples.items[n / 2];
+            out.p95 = self.samples.items[@min(n - 1, n * 95 / 100)];
+            out.p99 = self.samples.items[@min(n - 1, n * 99 / 100)];
+        }
+        return out;
+    }
+
+    pub fn bucketIndex(us: u64) usize {
+        if (us == 0) return 0;
+        const lz = @clz(us);
+        const bit = 63 - lz;
+        return @min(@as(usize, 31), @as(usize, bit) + 1);
+    }
+};
+
+pub const ProcStat = struct {
+    cpu_us: u64 = 0,
+    rss_kib: u64 = 0,
+    peak_rss_kib: u64 = 0,
+    threads: usize = 0,
+    fds: usize = 0,
+    alive: bool = false,
+};
+
+var cached_clk_tck: std.atomic.Value(u64) = .init(0);
+
+pub fn getClkTck(io: Io) u64 {
+    const cached = cached_clk_tck.load(.acquire);
+    if (cached != 0) return cached;
+    var clk: u64 = 100;
+    if (Io.Dir.openFileAbsolute(io, "/proc/self/auxv", .{})) |f| {
+        defer f.close(io);
+        var buf: [4096]u8 = undefined;
+        var r = f.readerStreaming(io, &buf);
+        var raw: [4096]u8 = undefined;
+        const n = r.interface.readSliceShort(&raw) catch 0;
+        const step = @sizeOf(usize) * 2;
+        var off: usize = 0;
+        while (off + step <= n) : (off += step) {
+            const key = std.mem.readInt(usize, raw[off..][0..@sizeOf(usize)], .little);
+            const val = std.mem.readInt(usize, raw[off + @sizeOf(usize) ..][0..@sizeOf(usize)], .little);
+            if (key == 0) break;
+            if (key == 17 and val > 0) { // AT_CLKTCK
+                clk = @intCast(val);
+                break;
+            }
+        }
+    } else |_| {}
+    cached_clk_tck.store(clk, .release);
+    return clk;
+}
+
+pub fn readSelfCpuUs() u64 {
+    var ts: linux.timespec = undefined;
+    const rc = linux.clock_gettime(.PROCESS_CPUTIME_ID, &ts);
+    if (rc == 0) {
+        const sec: u64 = if (ts.sec > 0) @intCast(ts.sec) else 0;
+        const nsec: u64 = if (ts.nsec > 0) @intCast(ts.nsec) else 0;
+        return sec * 1_000_000 + nsec / 1_000;
+    }
+    return 0;
+}
+
+fn readPidCpuClockUs(pid: std.posix.pid_t) ?u64 {
+    // Linux POSIX CPU clock for process: MAKE_PROCESS_CPUCLOCK(pid, CPUCLOCK_SCHED=2)
+    const raw: u32 = @bitCast((~@as(i32, pid) << 3) | 2);
+    var ts: linux.timespec = undefined;
+    const rc = linux.clock_gettime(@fromBackingInt(raw), &ts);
+    if (rc != 0) return null;
+    const sec: u64 = if (ts.sec > 0) @intCast(ts.sec) else 0;
+    const nsec: u64 = if (ts.nsec > 0) @intCast(ts.nsec) else 0;
+    return sec * 1_000_000 + nsec / 1_000;
+}
+
+fn readProcFile(io: Io, gpa: Allocator, path: []const u8, max_bytes: usize) ![]u8 {
+    const f = try Io.Dir.openFileAbsolute(io, path, .{});
+    defer f.close(io);
+    var buf: [4096]u8 = undefined;
+    var r = f.readerStreaming(io, &buf);
+    return r.interface.allocRemaining(gpa, .limited(max_bytes));
+}
+
+fn parseStatusValue(text: []const u8, prefix: []const u8) ?u64 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, prefix)) {
+            var toks = std.mem.tokenizeAny(u8, line[prefix.len..], " \t\r");
+            const tok = toks.next() orelse return null;
+            return std.fmt.parseInt(u64, tok, 10) catch null;
+        }
+    }
+    return null;
+}
+
+pub fn readProcStat(io: Io, gpa: Allocator, pid: std.posix.pid_t) ProcStat {
+    var result: ProcStat = .{};
+    var path_buf: [128]u8 = undefined;
+
+    // 1. Check /proc/<pid>/stat (proves alive & provides tick CPU fallback)
+    const stat_path = std.fmt.bufPrint(&path_buf, "/proc/{d}/stat", .{pid}) catch return result;
+    const stat_raw = readProcFile(io, gpa, stat_path, 16 * 1024) catch return result;
+    defer gpa.free(stat_raw);
+    result.alive = true;
+
+    if (readPidCpuClockUs(pid)) |exact_us| {
+        result.cpu_us = exact_us;
+    } else if (std.mem.lastIndexOfScalar(u8, stat_raw, ')')) |rparen| {
+        var parts = std.mem.tokenizeAny(u8, stat_raw[rparen + 1 ..], " \n");
+        var ok = true;
+        for (0..11) |_| {
+            if (parts.next() == null) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            const utime = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
+            const stime = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
+            const clk = getClkTck(io);
+            result.cpu_us = (utime + stime) * (1_000_000 / clk);
+        }
+    }
+
+    // 2. /proc/<pid>/status -> Threads, VmHWM, VmRSS
+    const status_path = std.fmt.bufPrint(&path_buf, "/proc/{d}/status", .{pid}) catch return result;
+    if (readProcFile(io, gpa, status_path, 64 * 1024)) |status_raw| {
+        defer gpa.free(status_raw);
+        if (parseStatusValue(status_raw, "Threads:")) |v| result.threads = @intCast(v);
+        if (parseStatusValue(status_raw, "VmHWM:")) |v| result.peak_rss_kib = v;
+        if (parseStatusValue(status_raw, "VmRSS:")) |v| result.rss_kib = v;
+    } else |_| {}
+
+    // 3. /proc/<pid>/smaps_rollup -> exact Rss (matches Table 2 methodology)
+    const smaps_path = std.fmt.bufPrint(&path_buf, "/proc/{d}/smaps_rollup", .{pid}) catch return result;
+    if (readProcFile(io, gpa, smaps_path, 64 * 1024)) |smaps_raw| {
+        defer gpa.free(smaps_raw);
+        if (parseStatusValue(smaps_raw, "Rss:")) |v| result.rss_kib = v;
+    } else |_| {}
+
+    // 4. /proc/<pid>/fd count
+    const fd_path = std.fmt.bufPrint(&path_buf, "/proc/{d}/fd", .{pid}) catch return result;
+    if (Io.Dir.openDirAbsolute(io, fd_path, .{ .iterate = true })) |d| {
+        var dir = d;
+        defer dir.close(io);
+        var it = dir.iterate();
+        var count: usize = 0;
+        while (it.next(io) catch null) |_| count += 1;
+        result.fds = count;
+    } else |_| {}
+
+    return result;
+}
+
+pub fn countTimeWait(io: Io, gpa: Allocator) usize {
+    _ = gpa;
+    const f = Io.Dir.openFileAbsolute(io, "/proc/net/tcp", .{}) catch return 0;
+    defer f.close(io);
+    var buf: [16384]u8 = undefined;
+    var r = f.readerStreaming(io, &buf);
+    _ = (r.interface.takeDelimiter('\n') catch return 0) orelse return 0; // header
+    var count: usize = 0;
+    while (r.interface.takeDelimiter('\n') catch null) |line| {
+        var toks = std.mem.tokenizeAny(u8, line, " \t");
+        _ = toks.next() orelse continue; // sl:
+        const local = toks.next() orelse continue;
+        const remote = toks.next() orelse continue;
+        const state = toks.next() orelse continue;
+        if (std.mem.eql(u8, state, "06")) {
+            if (std.mem.startsWith(u8, local, "0100007F:") or std.mem.startsWith(u8, remote, "0100007F:")) {
+                count += 1;
+            }
+        }
+    }
+    return count;
+}
+
+pub fn isPortListening(io: Io, gpa: Allocator, port: u16) bool {
+    _ = gpa;
+    const f = Io.Dir.openFileAbsolute(io, "/proc/net/tcp", .{}) catch return false;
+    defer f.close(io);
+    var target_buf: [16]u8 = undefined;
+    const target = std.fmt.bufPrint(&target_buf, "0100007F:{X:0>4}", .{port}) catch return false;
+    var buf: [16384]u8 = undefined;
+    var r = f.readerStreaming(io, &buf);
+    _ = (r.interface.takeDelimiter('\n') catch return false) orelse return false; // header
+    while (r.interface.takeDelimiter('\n') catch null) |line| {
+        var toks = std.mem.tokenizeAny(u8, line, " \t");
+        _ = toks.next() orelse continue;
+        const local = toks.next() orelse continue;
+        _ = toks.next() orelse continue;
+        const state = toks.next() orelse continue;
+        if (std.mem.eql(u8, state, "0A") and std.mem.eql(u8, local, target)) return true;
+    }
+    return false;
+}
+
+pub fn pickFreePort(io: Io) !u16 {
+    const addr: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    return listener.socket.address.getPort();
+}
+
+pub fn detectGitRevision(io: Io, gpa: Allocator) []u8 {
+    const res = std.process.run(gpa, io, .{
+        .argv = &.{ "git", "rev-parse", "--short", "HEAD" },
+        .stdout_limit = .limited(128),
+        .stderr_limit = .limited(256),
+    }) catch return gpa.dupe(u8, "unknown") catch unreachable;
+    defer gpa.free(res.stderr);
+    defer gpa.free(res.stdout);
+    const trimmed = std.mem.trim(u8, res.stdout, " \r\n\t");
+    if (trimmed.len == 0) return gpa.dupe(u8, "unknown") catch unreachable;
+    return gpa.dupe(u8, trimmed) catch unreachable;
+}
+
+pub const ManagedServer = struct {
+    child: std.process.Child,
+    pid: std.posix.pid_t,
+    port: u16,
+    initial_stat: ProcStat,
+    drain_thread: ?std.Thread = null,
+    stderr_file: ?Io.File = null,
+
+    const DrainCtx = struct {
+        io: Io,
+        file: Io.File,
+    };
+
+    fn drainStderr(ctx: DrainCtx) void {
+        var buf: [1024]u8 = undefined;
+        var r = ctx.file.readerStreaming(ctx.io, &buf);
+        var sink: [1024]u8 = undefined;
+        while (true) {
+            const n = r.interface.readSliceShort(&sink) catch break;
+            if (n == 0) break;
+        }
+    }
+
+    pub fn spawn(
+        io: Io,
+        gpa: Allocator,
+        argv: []const []const u8,
+        expected_port: ?u16,
+        wait_stable_threads: bool,
+    ) !ManagedServer {
+        var child = try std.process.spawn(io, .{
+            .argv = argv,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .pipe,
+        });
+        errdefer child.kill(io);
+
+        const pid = child.id orelse return error.MissingChildPid;
+        var port: u16 = expected_port orelse 0;
+
+        // Read first READY line from stderr pipe (fixture prints "READY <port>\n").
+        if (child.stderr) |stderr_f| {
+            var line_buf: [256]u8 = undefined;
+            var line_len: usize = 0;
+            var rbuf: [256]u8 = undefined;
+            var r = stderr_f.readerStreaming(io, &rbuf);
+            while (line_len < line_buf.len) {
+                var byte: [1]u8 = undefined;
+                const n = r.interface.readSliceShort(&byte) catch break;
+                if (n == 0) break;
+                if (byte[0] == '\n') break;
+                line_buf[line_len] = byte[0];
+                line_len += 1;
+            }
+            const line = std.mem.trim(u8, line_buf[0..line_len], " \r\t");
+            if (std.mem.startsWith(u8, line, "READY ")) {
+                if (std.fmt.parseInt(u16, std.mem.trim(u8, line[6..], " \r\t"), 10)) |p| {
+                    port = p;
+                } else |_| {}
+            }
+        }
+
+        if (port == 0) return error.ServerDidNotReportPort;
+
+        // Spawn background drainer so child stderr pipe never blocks.
+        var drain_thread: ?std.Thread = null;
+        if (child.stderr) |stderr_f| {
+            drain_thread = std.Thread.spawn(.{}, drainStderr, .{DrainCtx{ .io = io, .file = stderr_f }}) catch null;
+        }
+
+        // Wait for kernel TCP_LISTEN state on 127.0.0.1:port WITHOUT connecting a probe socket.
+        const start = Io.Timestamp.now(io, .awake);
+        var listening = false;
+        while (start.durationTo(Io.Timestamp.now(io, .awake)).toMilliseconds() < 10_000) {
+            if (isPortListening(io, gpa, port)) {
+                listening = true;
+                break;
+            }
+            const st = readProcStat(io, gpa, pid);
+            if (!st.alive) return error.ServerExitedEarly;
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+        if (!listening) return error.ServerListenTimeout;
+
+        // For multi-threaded pool servers (httpz), wait briefly until thread count stabilizes
+        // so the Fresh (0 peers) snapshot captures all initialized worker threads.
+        if (wait_stable_threads) {
+            var last_threads: usize = 0;
+            var stable_hits: usize = 0;
+            for (0..40) |_| {
+                try io.sleep(.fromMilliseconds(25), .awake);
+                const st = readProcStat(io, gpa, pid);
+                if (!st.alive) return error.ServerExitedEarly;
+                if (st.threads > 1 and st.threads == last_threads) {
+                    stable_hits += 1;
+                    if (stable_hits >= 2) break;
+                } else {
+                    stable_hits = 0;
+                    last_threads = st.threads;
+                }
+            }
+        } else {
+            try io.sleep(.fromMilliseconds(20), .awake);
+        }
+
+        const initial = readProcStat(io, gpa, pid);
+        return .{
+            .child = child,
+            .pid = pid,
+            .port = port,
+            .initial_stat = initial,
+            .drain_thread = drain_thread,
+            .stderr_file = child.stderr,
+        };
+    }
+
+    pub fn stop(self: *ManagedServer, io: Io) void {
+        self.child.kill(io);
+        if (self.drain_thread) |t| {
+            t.join();
+            self.drain_thread = null;
+        }
+    }
+};
+
+// ============================================================================
+// Timed HTTP/1.1 Keep-Alive Client (exact stage error attribution & reuse verification)
+// ============================================================================
+
+pub fn makeDeadline(io: Io, ms: u32) Io.Timeout {
+    if (ms == 0) return .none;
+    const t: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(ms) } };
+    return t.toDeadline(io);
+}
+
+const IoOpResult = union(enum) {
+    ok: usize,
+    eof,
+    timeout,
+    err: []const u8,
+};
+
+fn timedReadRaw(io: Io, stream: Stream, buf: []u8, deadline: Io.Timeout) IoOpResult {
+    var data: [1][]u8 = .{buf};
+    var storage: [1]Io.Operation.Storage = undefined;
+    var batch: Io.Batch = .init(&storage);
+    defer batch.cancel(io);
+    batch.addAt(0, .{ .net_read = .{ .socket_handle = stream.socket.handle, .data = &data } });
+    batch.awaitConcurrent(io, deadline) catch |err| switch (err) {
+        error.Timeout => return .timeout,
+        else => return .{ .err = @errorName(err) },
+    };
+    const item = batch.next() orelse return .timeout;
+    const read_res = item.result.net_read catch |err| return .{ .err = @errorName(err) };
+    if (read_res.data_len == 0) return .eof;
+    return .{ .ok = read_res.data_len };
+}
+
+fn timedWrite2(io: Io, stream: Stream, head: []const u8, body: []const u8, deadline: Io.Timeout) IoOpResult {
+    var h = head;
+    var b = body;
+    var total_written: usize = 0;
+    while (h.len > 0 or b.len > 0) {
+        var storage: [1]Io.Operation.Storage = undefined;
+        var batch: Io.Batch = .init(&storage);
+        defer batch.cancel(io);
+        const slices: [1][]const u8 = .{b};
+        batch.addAt(0, .{ .net_write = .{
+            .socket_handle = stream.socket.handle,
+            .header = h,
+            .data = &slices,
+            .splat = 1,
+        } });
+        batch.awaitConcurrent(io, deadline) catch |err| switch (err) {
+            error.Timeout => return .timeout,
+            else => return .{ .err = @errorName(err) },
+        };
+        const item = batch.next() orelse return .timeout;
+        const n = item.result.net_write catch |err| return .{ .err = @errorName(err) };
+        if (n == 0) return .eof;
+        total_written += n;
+        if (n < h.len) {
+            h = h[n..];
+        } else {
+            const rem = n - h.len;
+            h = &.{};
+            b = b[@min(rem, b.len)..];
+        }
+    }
+    return .{ .ok = total_written };
+}
+
+fn timedWriteAll(io: Io, stream: Stream, bytes: []const u8, deadline: Io.Timeout) IoOpResult {
+    return timedWrite2(io, stream, bytes, &.{}, deadline);
+}
+
+pub const ExpectedBody = union(enum) {
+    exact: []const u8,
+    repeat_byte: struct { byte: u8, len: usize },
+    any_capture: []u8,
+    discard_any,
+};
+
+pub const FailStage = enum { connect, write, read_head, status, body, reuse, timeout };
+
+pub const RequestOutcome = struct {
+    ok: bool = false,
+    status_code: u16 = 0,
+    bytes: u64 = 0,
+    captured_len: usize = 0,
+    ttfb_us: u64 = 0,
+    total_us: u64 = 0,
+    server_closed: bool = false,
+    reused: bool = false,
+    fail_stage: ?FailStage = null,
+    fail_detail: []const u8 = "",
+};
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+pub const HttpConn = struct {
+    io: Io,
+    stream: Stream,
+    rbuf: []u8,
+    seek: usize = 0,
+    end: usize = 0,
+    requests_completed: u64 = 0,
+    last_done_ns: i96 = 0,
+    closed: bool = false,
+
+    pub fn connect(io: Io, port: u16, rbuf: []u8) !HttpConn {
+        const addr: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        const one: c_int = 1;
+        _ = linux.setsockopt(
+            stream.socket.handle,
+            linux.IPPROTO.TCP,
+            linux.TCP.NODELAY,
+            std.mem.asBytes(&one).ptr,
+            @sizeOf(c_int),
+        );
+        return .{
+            .io = io,
+            .stream = stream,
+            .rbuf = rbuf,
+        };
+    }
+
+    pub fn close(self: *HttpConn) void {
+        if (!self.closed) {
+            self.stream.close(self.io);
+            self.closed = true;
+        }
+    }
+
+    fn buffered(self: *const HttpConn) []const u8 {
+        return self.rbuf[self.seek..self.end];
+    }
+
+    fn compact(self: *HttpConn) void {
+        if (self.seek == 0) return;
+        const len = self.end - self.seek;
+        if (len > 0) std.mem.copyForwards(u8, self.rbuf[0..len], self.rbuf[self.seek..self.end]);
+        self.seek = 0;
+        self.end = len;
+    }
+
+    fn fillMore(self: *HttpConn, deadline: Io.Timeout) IoOpResult {
+        if (self.end == self.rbuf.len) {
+            self.compact();
+            if (self.end == self.rbuf.len) return .{ .err = "ReadBufferFull" };
+        }
+        const res = timedReadRaw(self.io, self.stream, self.rbuf[self.end..], deadline);
+        switch (res) {
+            .ok => |n| {
+                self.end += n;
+                return .{ .ok = n };
+            },
+            else => return res,
+        }
+    }
+
+    fn readLine(self: *HttpConn, deadline: Io.Timeout) union(enum) { line: []const u8, eof, timeout, err: []const u8 } {
+        while (true) {
+            if (std.mem.indexOfScalar(u8, self.rbuf[self.seek..self.end], '\n')) |rel| {
+                const start = self.seek;
+                self.seek += rel + 1;
+                return .{ .line = self.rbuf[start..self.seek] };
+            }
+            if (self.end == self.rbuf.len) {
+                self.compact();
+                if (self.end == self.rbuf.len) return .{ .err = "LineTooLong" };
+            }
+            switch (self.fillMore(deadline)) {
+                .ok => {},
+                .eof => return .eof,
+                .timeout => return .timeout,
+                .err => |e| return .{ .err = e },
+            }
+        }
+    }
+
+    pub fn sendAndReceive(
+        self: *HttpConn,
+        req_headers: []const u8,
+        req_body: ?[]const u8,
+        expected: ExpectedBody,
+        expect_reuse: bool,
+        timeout_ms: u32,
+        start_ts_override: ?Io.Timestamp,
+        slow_read_delay_ms: u32,
+    ) RequestOutcome {
+        var out: RequestOutcome = .{
+            .reused = self.requests_completed > 0,
+        };
+        const t0 = start_ts_override orelse Io.Timestamp.now(self.io, .awake);
+        const deadline = makeDeadline(self.io, timeout_ms);
+
+        // Write headers + optional body in one vectored writev loop.
+        const body_slice = req_body orelse &.{};
+        if (req_headers.len > 0 or body_slice.len > 0) {
+            switch (timedWrite2(self.io, self.stream, req_headers, body_slice, deadline)) {
+                .ok => {},
+                .timeout => {
+                    out.fail_stage = .timeout;
+                    out.fail_detail = "write_timeout";
+                    return out;
+                },
+                .eof => {
+                    out.fail_stage = if (expect_reuse) .reuse else .write;
+                    out.fail_detail = "write_eof";
+                    return out;
+                },
+                .err => |e| {
+                    out.fail_stage = if (expect_reuse) .reuse else .write;
+                    out.fail_detail = e;
+                    return out;
+                },
+            }
+        }
+
+        // Read response status line and headers.
+        const status_line = switch (self.readLine(deadline)) {
+            .line => |l| l,
+            .timeout => {
+                out.fail_stage = .timeout;
+                out.fail_detail = "read_head_timeout";
+                return out;
+            },
+            .eof => {
+                out.fail_stage = if (expect_reuse) .reuse else .read_head;
+                out.fail_detail = "read_head_eof";
+                return out;
+            },
+            .err => |e| {
+                out.fail_stage = if (expect_reuse) .reuse else .read_head;
+                out.fail_detail = e;
+                return out;
+            },
+        };
+        const t_first = Io.Timestamp.now(self.io, .awake);
+        const ttfb_i = t0.durationTo(t_first).toMicroseconds();
+        out.ttfb_us = if (ttfb_i > 0) @intCast(ttfb_i) else 0;
+
+        // Parse "HTTP/1.x NNN ..."
+        if (status_line.len < 12 or !std.mem.startsWith(u8, status_line, "HTTP/1.")) {
+            out.fail_stage = .read_head;
+            out.fail_detail = "invalid_status_line";
+            return out;
+        }
+        const is_http10 = status_line[7] == '0';
+        const code = std.fmt.parseInt(u16, status_line[9..12], 10) catch {
+            out.fail_stage = .read_head;
+            out.fail_detail = "invalid_status_code";
+            return out;
+        };
+        out.status_code = code;
+
+        var content_length: ?usize = null;
+        var chunked = false;
+        var conn_close = is_http10;
+        var conn_keepalive = false;
+
+        while (true) {
+            const hline = switch (self.readLine(deadline)) {
+                .line => |l| l,
+                .timeout => {
+                    out.fail_stage = .timeout;
+                    out.fail_detail = "read_headers_timeout";
+                    return out;
+                },
+                .eof, .err => {
+                    out.fail_stage = .read_head;
+                    out.fail_detail = "read_headers_err";
+                    return out;
+                },
+            };
+            const trimmed = std.mem.trimEnd(u8, hline, "\r\n");
+            if (trimmed.len == 0) break;
+            if (std.mem.indexOfScalar(u8, trimmed, ':')) |colon| {
+                const name = std.mem.trim(u8, trimmed[0..colon], " \t");
+                const val = std.mem.trim(u8, trimmed[colon + 1 ..], " \t");
+                if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+                    content_length = std.fmt.parseInt(usize, val, 10) catch {
+                        out.fail_stage = .read_head;
+                        out.fail_detail = "invalid_content_length";
+                        return out;
+                    };
+                } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+                    if (containsIgnoreCase(val, "chunked")) chunked = true;
+                } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
+                    if (containsIgnoreCase(val, "close")) conn_close = true;
+                    if (containsIgnoreCase(val, "keep-alive")) conn_keepalive = true;
+                }
+            }
+        }
+        if (is_http10 and conn_keepalive) conn_close = false;
+        out.server_closed = conn_close;
+
+        // Read & verify body.
+        var body_mismatch = false;
+        var received: usize = 0;
+
+        const consumeChunk = struct {
+            fn check(exp: ExpectedBody, offset: usize, chunk: []const u8, captured: *usize) bool {
+                switch (exp) {
+                    .exact => |slice| {
+                        if (offset + chunk.len > slice.len) return false;
+                        return std.mem.eql(u8, slice[offset .. offset + chunk.len], chunk);
+                    },
+                    .repeat_byte => |rep| {
+                        if (offset + chunk.len > rep.len) return false;
+                        return std.mem.allEqual(u8, chunk, rep.byte);
+                    },
+                    .any_capture => |dst| {
+                        const room = dst.len -| captured.*;
+                        const copy_n = @min(room, chunk.len);
+                        if (copy_n > 0) {
+                            @memcpy(dst[captured.* .. captured.* + copy_n], chunk[0..copy_n]);
+                            captured.* += copy_n;
+                        }
+                        return true;
+                    },
+                    .discard_any => return true,
+                }
+            }
+        }.check;
+
+        if (chunked) {
+            while (true) {
+                const sz_line = switch (self.readLine(deadline)) {
+                    .line => |l| l,
+                    .timeout => {
+                        out.fail_stage = .timeout;
+                        out.fail_detail = "chunk_size_timeout";
+                        return out;
+                    },
+                    .eof, .err => {
+                        out.fail_stage = .body;
+                        out.fail_detail = "chunk_size_eof";
+                        return out;
+                    },
+                };
+                const sz_trim = std.mem.trimEnd(u8, sz_line, "\r\n");
+                const sz_part = sz_trim[0 .. std.mem.indexOfScalar(u8, sz_trim, ';') orelse sz_trim.len];
+                const chunk_len = std.fmt.parseUnsigned(usize, std.mem.trim(u8, sz_part, " \t"), 16) catch {
+                    out.fail_stage = .body;
+                    out.fail_detail = "invalid_chunk_size";
+                    return out;
+                };
+                if (chunk_len == 0) {
+                    // Consume trailing CRLF / trailers until blank line.
+                    while (true) {
+                        const tr = switch (self.readLine(deadline)) {
+                            .line => |l| l,
+                            .timeout => {
+                                out.fail_stage = .timeout;
+                                out.fail_detail = "chunk_trailer_timeout";
+                                return out;
+                            },
+                            .eof, .err => {
+                                out.fail_stage = .body;
+                                out.fail_detail = "chunk_trailer_eof";
+                                return out;
+                            },
+                        };
+                        if (std.mem.trimEnd(u8, tr, "\r\n").len == 0) break;
+                    }
+                    break;
+                }
+                var rem = chunk_len;
+                while (rem > 0) {
+                    if (self.seek == self.end) {
+                        switch (self.fillMore(deadline)) {
+                            .ok => {},
+                            .timeout => {
+                                out.fail_stage = .timeout;
+                                out.fail_detail = "chunk_data_timeout";
+                                return out;
+                            },
+                            .eof, .err => {
+                                out.fail_stage = .body;
+                                out.fail_detail = "chunk_data_eof";
+                                return out;
+                            },
+                        }
+                    }
+                    const avail = @min(rem, self.end - self.seek);
+                    const slice = self.rbuf[self.seek .. self.seek + avail];
+                    if (code == 200 and !consumeChunk(expected, received, slice, &out.captured_len)) {
+                        body_mismatch = true;
+                    }
+                    self.seek += avail;
+                    received += avail;
+                    rem -= avail;
+                    if (slow_read_delay_ms > 0) {
+                        self.io.sleep(.fromMilliseconds(slow_read_delay_ms), .awake) catch {};
+                    }
+                }
+                // Consume CRLF after chunk payload.
+                var crlf_rem: usize = 2;
+                while (crlf_rem > 0) {
+                    if (self.seek == self.end) {
+                        switch (self.fillMore(deadline)) {
+                            .ok => {},
+                            .timeout => {
+                                out.fail_stage = .timeout;
+                                out.fail_detail = "chunk_crlf_timeout";
+                                return out;
+                            },
+                            .eof, .err => {
+                                out.fail_stage = .body;
+                                out.fail_detail = "chunk_crlf_eof";
+                                return out;
+                            },
+                        }
+                    }
+                    const take = @min(crlf_rem, self.end - self.seek);
+                    self.seek += take;
+                    crlf_rem -= take;
+                }
+            }
+        } else if (content_length) |cl| {
+            var rem = cl;
+            while (rem > 0) {
+                if (self.seek == self.end) {
+                    switch (self.fillMore(deadline)) {
+                        .ok => {},
+                        .timeout => {
+                            out.fail_stage = .timeout;
+                            out.fail_detail = "body_read_timeout";
+                            return out;
+                        },
+                        .eof, .err => {
+                            out.fail_stage = .body;
+                            out.fail_detail = "body_read_eof";
+                            return out;
+                        },
+                    }
+                }
+                const avail = @min(rem, self.end - self.seek);
+                const slice = self.rbuf[self.seek .. self.seek + avail];
+                if (code == 200 and !consumeChunk(expected, received, slice, &out.captured_len)) {
+                    body_mismatch = true;
+                }
+                self.seek += avail;
+                received += avail;
+                rem -= avail;
+                if (slow_read_delay_ms > 0 and rem > 0) {
+                    self.io.sleep(.fromMilliseconds(slow_read_delay_ms), .awake) catch {};
+                }
+            }
+        } else if (conn_close) {
+            // Read until EOF.
+            while (true) {
+                if (self.seek == self.end) {
+                    switch (self.fillMore(deadline)) {
+                        .ok => {},
+                        .eof => break,
+                        .timeout => {
+                            out.fail_stage = .timeout;
+                            out.fail_detail = "body_eof_timeout";
+                            return out;
+                        },
+                        .err => {
+                            out.fail_stage = .body;
+                            out.fail_detail = "body_eof_err";
+                            return out;
+                        },
+                    }
+                }
+                const avail = self.end - self.seek;
+                const slice = self.rbuf[self.seek .. self.seek + avail];
+                if (code == 200 and !consumeChunk(expected, received, slice, &out.captured_len)) {
+                    body_mismatch = true;
+                }
+                self.seek += avail;
+                received += avail;
+            }
+        }
+
+        const t1 = Io.Timestamp.now(self.io, .awake);
+        const total_i = t0.durationTo(t1).toMicroseconds();
+        out.total_us = if (total_i > 0) @intCast(total_i) else 0;
+        out.bytes = received;
+        self.last_done_ns = t1.nanoseconds;
+
+        if (code != 200) {
+            out.fail_stage = .status;
+            out.fail_detail = "non_200_status";
+            return out;
+        }
+        const expected_len: ?usize = switch (expected) {
+            .exact => |s| s.len,
+            .repeat_byte => |r| r.len,
+            .any_capture, .discard_any => null,
+        };
+        if (body_mismatch or (expected_len != null and received != expected_len.?)) {
+            out.fail_stage = .body;
+            out.fail_detail = "body_mismatch";
+            return out;
+        }
+
+        self.requests_completed += 1;
+        out.ok = true;
+        return out;
+    }
+
+    pub fn sendSlowUpload(
+        self: *HttpConn,
+        req_headers: []const u8,
+        body: []const u8,
+        chunk_size: usize,
+        delay_ms: u32,
+        expected: ExpectedBody,
+        timeout_ms: u32,
+    ) RequestOutcome {
+        const t0 = Io.Timestamp.now(self.io, .awake);
+        const deadline = makeDeadline(self.io, timeout_ms);
+        switch (timedWriteAll(self.io, self.stream, req_headers, deadline)) {
+            .ok => {},
+            .timeout => return .{ .fail_stage = .timeout, .fail_detail = "slow_upload_head_timeout" },
+            .eof, .err => return .{ .fail_stage = .write, .fail_detail = "slow_upload_head_err" },
+        }
+        var sent: usize = 0;
+        while (sent < body.len) {
+            const n = @min(chunk_size, body.len - sent);
+            switch (timedWriteAll(self.io, self.stream, body[sent .. sent + n], deadline)) {
+                .ok => {},
+                .timeout => return .{ .fail_stage = .timeout, .fail_detail = "slow_upload_body_timeout" },
+                .eof, .err => return .{ .fail_stage = .write, .fail_detail = "slow_upload_body_err" },
+            }
+            sent += n;
+            if (sent < body.len and delay_ms > 0) {
+                self.io.sleep(.fromMilliseconds(delay_ms), .awake) catch {};
+            }
+        }
+        return self.sendAndReceive("", null, expected, false, timeout_ms, t0, 0);
+    }
+
+    pub fn verifyForcedCloseEof(self: *HttpConn, timeout_ms: u32) bool {
+        if (self.seek < self.end) return false;
+        const deadline = makeDeadline(self.io, timeout_ms);
+        return switch (self.fillMore(deadline)) {
+            .eof => true,
+            else => false,
+        };
+    }
+
+    pub fn upgradeAndEcho(self: *HttpConn, pings: usize, delay_ms: u32, timeout_ms: u32) !void {
+        const deadline = makeDeadline(self.io, timeout_ms);
+        const req = "GET /upgrade HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n";
+        switch (timedWriteAll(self.io, self.stream, req, deadline)) {
+            .ok => {},
+            else => return error.UpgradeWriteFailed,
+        }
+        // Read 101 response headers.
+        const status = switch (self.readLine(deadline)) {
+            .line => |l| l,
+            else => return error.UpgradeReadFailed,
+        };
+        if (!std.mem.startsWith(u8, status, "HTTP/1.1 101 ")) return error.UpgradeBadStatus;
+        while (true) {
+            const h = switch (self.readLine(deadline)) {
+                .line => |l| l,
+                else => return error.UpgradeReadFailed,
+            };
+            if (std.mem.trimEnd(u8, h, "\r\n").len == 0) break;
+        }
+        // Exchange ping frames.
+        for (0..pings) |i| {
+            var msg_buf: [32]u8 = undefined;
+            const msg = std.fmt.bufPrint(&msg_buf, "ping-{d:0>4}\n", .{i}) catch unreachable;
+            const ping_dl = makeDeadline(self.io, timeout_ms);
+            switch (timedWriteAll(self.io, self.stream, msg, ping_dl)) {
+                .ok => {},
+                else => return error.UpgradePingWriteFailed,
+            }
+            var got: [32]u8 = undefined;
+            var got_len: usize = 0;
+            while (got_len < msg.len) {
+                if (self.seek == self.end) {
+                    switch (self.fillMore(ping_dl)) {
+                        .ok => {},
+                        else => return error.UpgradePingReadFailed,
+                    }
+                }
+                const n = @min(msg.len - got_len, self.end - self.seek);
+                @memcpy(got[got_len .. got_len + n], self.rbuf[self.seek .. self.seek + n]);
+                self.seek += n;
+                got_len += n;
+            }
+            if (!std.mem.eql(u8, got[0..msg.len], msg)) return error.UpgradeEchoMismatch;
+            if (delay_ms > 0 and i + 1 < pings) {
+                self.io.sleep(.fromMilliseconds(delay_ms), .awake) catch {};
+            }
+        }
+    }
+};
+
+// ============================================================================
+// Deterministic Paired Bootstrap Statistics
+// ============================================================================
+
+pub const RatioStats = struct {
+    pairs: usize = 0,
+    baseline_median: f64 = 0,
+    baseline_min: f64 = 0,
+    baseline_max: f64 = 0,
+    candidate_median: f64 = 0,
+    candidate_min: f64 = 0,
+    candidate_max: f64 = 0,
+    ratio_median: f64 = 0,
+    ratio_min: f64 = 0,
+    ratio_max: f64 = 0,
+    ci95_low: f64 = 0,
+    ci95_high: f64 = 0,
+    target: f64 = 1.0,
+    inconclusive: bool = true,
+};
+
+pub fn medianF64(gpa: Allocator, values: []const f64) f64 {
+    if (values.len == 0) return 0;
+    const copy = gpa.dupe(f64, values) catch return values[0];
+    defer gpa.free(copy);
+    std.mem.sort(f64, copy, {}, std.sort.asc(f64));
+    const n = copy.len;
+    if (n % 2 == 1) return copy[n / 2];
+    return (copy[n / 2 - 1] + copy[n / 2]) * 0.5;
+}
+
+pub fn minMaxF64(values: []const f64) struct { min: f64, max: f64 } {
+    if (values.len == 0) return .{ .min = 0, .max = 0 };
+    var mn = values[0];
+    var mx = values[0];
+    for (values[1..]) |v| {
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+    }
+    return .{ .min = mn, .max = mx };
+}
+
+pub fn computePairedRatioStats(
+    gpa: Allocator,
+    baseline: []const f64,
+    candidate: []const f64,
+    target: f64,
+    seed: u64,
+) RatioStats {
+    const n = @min(baseline.len, candidate.len);
+    if (n == 0) return .{ .target = target, .inconclusive = true };
+
+    var ratios = gpa.alloc(f64, n) catch return .{ .target = target, .inconclusive = true };
+    defer gpa.free(ratios);
+
+    var valid_count: usize = 0;
+    for (0..n) |i| {
+        if (baseline[i] > 0) {
+            ratios[valid_count] = candidate[i] / baseline[i];
+            valid_count += 1;
+        }
+    }
+    const b_mm = minMaxF64(baseline[0..n]);
+    const c_mm = minMaxF64(candidate[0..n]);
+    var out = RatioStats{
+        .pairs = valid_count,
+        .baseline_median = medianF64(gpa, baseline[0..n]),
+        .baseline_min = b_mm.min,
+        .baseline_max = b_mm.max,
+        .candidate_median = medianF64(gpa, candidate[0..n]),
+        .candidate_min = c_mm.min,
+        .candidate_max = c_mm.max,
+        .target = target,
+        .inconclusive = true,
+    };
+    if (valid_count == 0) return out;
+
+    const valid_ratios = ratios[0..valid_count];
+    const r_mm = minMaxF64(valid_ratios);
+    out.ratio_median = medianF64(gpa, valid_ratios);
+    out.ratio_min = r_mm.min;
+    out.ratio_max = r_mm.max;
+
+    if (valid_count == 1) {
+        out.ci95_low = valid_ratios[0];
+        out.ci95_high = valid_ratios[0];
+        // A single pair cannot establish a statistically conclusive CI.
+        out.inconclusive = true;
+        return out;
+    }
+
+    const resamples: usize = 1000;
+    var boot_medians: [resamples]f64 = undefined;
+    var sample_buf = gpa.alloc(f64, valid_count) catch return out;
+    defer gpa.free(sample_buf);
+
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rand = prng.random();
+    for (0..resamples) |b| {
+        for (0..valid_count) |j| {
+            const idx = rand.intRangeLessThan(usize, 0, valid_count);
+            sample_buf[j] = valid_ratios[idx];
+        }
+        std.mem.sort(f64, sample_buf, {}, std.sort.asc(f64));
+        if (valid_count % 2 == 1) {
+            boot_medians[b] = sample_buf[valid_count / 2];
+        } else {
+            boot_medians[b] = (sample_buf[valid_count / 2 - 1] + sample_buf[valid_count / 2]) * 0.5;
+        }
+    }
+    std.mem.sort(f64, &boot_medians, {}, std.sort.asc(f64));
+    out.ci95_low = boot_medians[25]; // 2.5th percentile
+    out.ci95_high = boot_medians[975]; // 97.5th percentile
+    out.inconclusive = (out.ci95_low <= target and out.ci95_high >= target);
+    return out;
+}
+
+// ============================================================================
+// Pure NDJSON stdout & diagnostic stderr writers
+// ============================================================================
+
+pub const NdjsonStdout = struct {
+    io: Io,
+    mutex: Io.Mutex = .init,
+
+    pub fn emit(self: *NdjsonStdout, gpa: Allocator, record: anytype) void {
+        const json_line = std.json.Stringify.valueAlloc(gpa, record, .{}) catch return;
+        defer gpa.free(json_line);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var buf: [4096]u8 = undefined;
+        var w = Io.File.stdout().writerStreaming(self.io, &buf);
+        w.interface.writeAll(json_line) catch return;
+        w.interface.writeAll("\n") catch return;
+        w.interface.flush() catch return;
+    }
+};
+
+pub fn logStderr(io: Io, comptime fmt: []const u8, args: anytype) void {
+    var buf: [4096]u8 = undefined;
+    var w = Io.File.stderr().writerStreaming(io, &buf);
+    w.interface.print(fmt, args) catch return;
+    w.interface.flush() catch return;
+}

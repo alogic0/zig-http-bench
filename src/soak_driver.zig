@@ -316,12 +316,17 @@ fn nextArg(args: *std.process.Args.Iterator, flag: []const u8) ![]const u8 {
 }
 
 pub fn main(init: std.process.Init) !void {
+    return run(init, false);
+}
+
+pub fn run(init: std.process.Init, subcommand: bool) !void {
     const io = init.io;
     const gpa = init.gpa;
 
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, gpa);
     defer args.deinit();
     _ = args.next();
+    if (subcommand) _ = args.next();
 
     var cfg = SoakConfig{};
     while (args.next()) |arg| {
@@ -372,6 +377,8 @@ pub fn main(init: std.process.Init) !void {
         if (!cfg.idle_check_set) cfg.idle_check_s = 60;
     }
 
+    if (cfg.cycles == 0 or cfg.duration_s == 0 or cfg.duration_s > std.math.maxInt(u64) / 1000 or
+        cfg.idle_check_s > std.math.maxInt(i64)) return error.InvalidArgument;
     const server_bin = cfg.server_bin orelse {
         common.logStderr(io, "error: --server-bin is required\n", .{});
         return error.MissingServerBin;
@@ -726,6 +733,7 @@ pub fn main(init: std.process.Init) !void {
         if (all_ok) "PASS" else "FAIL",
     });
 
+    if (ndjson.failed) return error.OutputFailed;
     if (!all_ok) return error.SoakFailed;
 }
 

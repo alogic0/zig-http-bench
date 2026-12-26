@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const common = @import("common.zig");
+const order = @import("order.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -109,6 +110,10 @@ const Config = struct {
     quick: bool = false,
     full: bool = false,
     sustained_churn: bool = false,
+    randomized: bool = false,
+    cooldown_ms: u32 = 0,
+    max_time_wait: ?usize = null,
+    settle_timeout_ms: u32 = 60_000,
 };
 
 const BuildTarget = struct {
@@ -124,6 +129,7 @@ const BuildTarget = struct {
 };
 
 const PhaseRecord = struct {
+    order_index: usize = 0,
     record_type: []const u8 = "phase",
     revision: []const u8,
     zig_version: []const u8 = builtin.zig_version_string,
@@ -170,6 +176,8 @@ const PhaseRecord = struct {
 };
 
 const SummaryRecord = struct {
+    order_sensitive: bool,
+    order_effect: order.Effect,
     record_type: []const u8 = "summary",
     revision: []const u8,
     zig_version: []const u8 = builtin.zig_version_string,
@@ -195,6 +203,7 @@ const SummaryRecord = struct {
 };
 
 const StoredSample = struct {
+    order_index: usize,
     build: []const u8,
     workload: []const u8,
     phase: []const u8,
@@ -218,6 +227,7 @@ const StoredSample = struct {
 };
 
 const Driver = struct {
+    order_index: usize = 0,
     io: Io,
     gpa: Allocator,
     cfg: Config,
@@ -256,6 +266,7 @@ const Driver = struct {
 
     fn emitPhase(self: *Driver, target: BuildTarget, phase: PhaseRecord) void {
         var rec = phase;
+        rec.order_index = self.order_index;
         rec.configured_workers = target.workers;
         rec.hot_wait_ms = target.hot_wait_ms;
         rec.stream_window = target.stream_window;
@@ -263,6 +274,7 @@ const Driver = struct {
         self.out.emit(self.gpa, rec);
         if (!std.mem.eql(u8, rec.phase, "warmup")) {
             self.samples.append(self.gpa, .{
+                .order_index = self.order_index,
                 .build = rec.build,
                 .workload = rec.workload,
                 .phase = rec.phase,
@@ -283,13 +295,15 @@ const Driver = struct {
                 .errors = rec.errors_by_stage.total(),
                 .reuse_verified = rec.reuse_verified,
                 .ok = rec.ok,
-            }) catch {};
-            if (!rec.ok) {
-                if (std.mem.eql(u8, rec.build, "candidate")) {
-                    self.candidate_unexpected_errors += @max(@as(u64, 1), rec.errors_by_stage.total());
-                } else {
-                    self.baseline_errors += @max(@as(u64, 1), rec.errors_by_stage.total());
-                }
+            }) catch {
+                self.out.failed = true;
+            };
+        }
+        if (!rec.ok) {
+            if (std.mem.eql(u8, rec.build, "candidate")) {
+                self.candidate_unexpected_errors += @max(@as(u64, 1), rec.errors_by_stage.total());
+            } else {
+                self.baseline_errors += @max(@as(u64, 1), rec.errors_by_stage.total());
             }
         }
     }
@@ -404,180 +418,10 @@ const Driver = struct {
 // Concurrent Load Runner (steady time-bounded, fixed-count, or offered-rate)
 // ============================================================================
 
-const WorkloadSpec = struct {
-    name: []const u8,
-    req_headers: []const u8,
-    req_body: ?[]const u8 = null,
-    expected: common.ExpectedBody,
-    keep_alive: bool = true,
-    timeout_ms: u32 = 5000,
-    slow_read_delay_ms: u32 = 0,
-};
-
-// Arrival i belongs to client i % clients. Compute its time directly to avoid
-// accumulating rounding error at rates that do not divide one second.
-const Offered = struct {
-    fn count(rate: u64, duration_ms: u64) !usize {
-        if (rate == 0 or duration_ms == 0) return error.InvalidArgument;
-        const n = (@as(u128, rate) * duration_ms + 999) / 1000;
-        return std.math.cast(usize, n) orelse error.InvalidArgument;
-    }
-
-    fn share(total: usize, clients: usize, index: usize) usize {
-        return total / clients + @as(usize, @intFromBool(index < total % clients));
-    }
-
-    fn offset(rate: u64, index: usize) i96 {
-        return @intCast(@as(u128, index) * std.time.ns_per_s / rate);
-    }
-};
-
-test "offered arrivals cover the interval exactly once across uneven clients" {
-    const t = std.testing;
-    const total = try Offered.count(5000, 3000);
-    try t.expectEqual(15000, total);
-    var sent: usize = 0;
-    for (0..128) |i| {
-        const n = Offered.share(total, 128, i);
-        try t.expectEqual(@as(usize, if (i < 24) 118 else 117), n);
-        sent += n;
-    }
-    try t.expectEqual(total, sent);
-    try t.expectEqual(0, Offered.share(1, 128, 1));
-    try t.expectEqual(2, try Offered.count(3, 500));
-    try t.expectEqual(std.time.ns_per_s, Offered.offset(3, 3));
-    try t.expectError(error.InvalidArgument, Offered.count(0, 100));
-    try t.expectError(error.InvalidArgument, Offered.count(std.math.maxInt(u64), 2000));
-}
-
-const WorkerConfig = struct {
-    io: Io,
-    gpa: Allocator,
-    port: u16,
-    spec: WorkloadSpec,
-    stop_flag: *std.atomic.Value(bool),
-    fixed_requests: ?usize = null, // if non-null, run exact count instead of waiting for stop_flag
-    offered_rate: u64 = 0,
-    start_gate: ?*Io.Event = null,
-    start_ts: Io.Timestamp,
-    worker_index: usize,
-    total_workers: usize,
-
-    // outputs
-    successes: u64 = 0,
-    reused_requests: u64 = 0,
-    bytes: u64 = 0,
-    errors: common.ErrorsByStage = .{},
-    lat: common.LatencyRecorder = .{},
-    ttfb: common.LatencyRecorder = .{},
-    first_err_detail: []const u8 = "",
-
-    fn recordError(self: *WorkerConfig, stage: common.FailStage, detail: []const u8) void {
-        if (self.first_err_detail.len == 0) self.first_err_detail = detail;
-        switch (stage) {
-            .connect => self.errors.connect += 1,
-            .write => self.errors.write += 1,
-            .read_head => self.errors.read_head += 1,
-            .status => self.errors.status += 1,
-            .body => self.errors.body += 1,
-            .reuse => self.errors.reuse += 1,
-            .timeout => self.errors.timeout += 1,
-        }
-    }
-
-    fn run(self: *WorkerConfig) void {
-        const rbuf = self.gpa.alloc(u8, 64 * 1024) catch {
-            self.errors.connect += 1;
-            return;
-        };
-        defer self.gpa.free(rbuf);
-
-        var conn_opt: ?common.HttpConn = null;
-        defer if (conn_opt) |*c| c.close();
-
-        var req_idx: usize = 0;
-        if (self.start_gate) |gate| gate.waitUncancelable(self.io);
-
-        while (true) {
-            if (self.fixed_requests) |limit| {
-                if (req_idx >= limit) break;
-            } else {
-                if (self.stop_flag.load(.acquire)) break;
-            }
-
-            var request_start: ?Io.Timestamp = null;
-            if (self.offered_rate > 0) {
-                // Finish in-flight requests but never drain an unbounded backlog.
-                // A shortfall invalidates the phase even without socket errors.
-                if (self.stop_flag.load(.acquire)) break;
-                const arrival = self.worker_index + req_idx * self.total_workers;
-                const target_ns = self.start_ts.nanoseconds + Offered.offset(self.offered_rate, arrival);
-                request_start = .{ .nanoseconds = target_ns };
-                const now = Io.Timestamp.now(self.io, .awake);
-                if (now.nanoseconds < target_ns) {
-                    const wait_ns = target_ns - now.nanoseconds;
-                    self.io.sleep(.fromNanoseconds(wait_ns), .awake) catch {};
-                }
-            }
-            req_idx += 1;
-
-            var expect_reuse = false;
-            if (self.spec.keep_alive) {
-                if (conn_opt == null) {
-                    conn_opt = common.HttpConn.connect(self.io, self.port, rbuf) catch {
-                        self.recordError(.connect, "connect_failed");
-                        if (self.fixed_requests == null) self.io.sleep(.fromMilliseconds(2), .awake) catch {};
-                        continue;
-                    };
-                } else {
-                    expect_reuse = true;
-                }
-            } else {
-                if (conn_opt) |*c| {
-                    c.close();
-                    conn_opt = null;
-                }
-                // Churn includes the dial. Offered load already includes it
-                // through the earlier scheduled arrival.
-                if (request_start == null) request_start = Io.Timestamp.now(self.io, .awake);
-                conn_opt = common.HttpConn.connect(self.io, self.port, rbuf) catch {
-                    self.recordError(.connect, "churn_connect_failed");
-                    continue;
-                };
-            }
-
-            const conn = &conn_opt.?;
-            const res = conn.sendAndReceive(
-                self.spec.req_headers,
-                self.spec.req_body,
-                self.spec.expected,
-                expect_reuse,
-                self.spec.timeout_ms,
-                request_start,
-                self.spec.slow_read_delay_ms,
-            );
-            if (res.ok) {
-                self.successes += 1;
-                if (res.reused) self.reused_requests += 1;
-                self.bytes += res.bytes;
-                self.lat.record(self.gpa, res.total_us);
-                self.ttfb.record(self.gpa, res.ttfb_us);
-                if (!self.spec.keep_alive or res.server_closed) {
-                    if (self.spec.keep_alive and res.server_closed) {
-                        // Server closed a keep-alive connection unexpectedly!
-                        self.recordError(.reuse, "unexpected_connection_close_header");
-                    }
-                    conn.close();
-                    conn_opt = null;
-                }
-            } else {
-                self.recordError(res.fail_stage orelse .read_head, res.fail_detail);
-                conn.close();
-                conn_opt = null;
-            }
-        }
-    }
-};
+const worker_mod = @import("worker.zig");
+const WorkloadSpec = worker_mod.WorkloadSpec;
+const Offered = worker_mod.Offered;
+const WorkerConfig = worker_mod.WorkerConfig;
 
 test "churn measures dial once, preserves scheduled time and skips failed dials" {
     const t = std.testing;
@@ -758,7 +602,7 @@ fn runWorkloadPhase(
     else
         (total_errs.reuse == 0);
 
-    var is_ok = total_errs.total() == 0 and total_ok > 0 and (!spec.keep_alive or reuse_ok) and
+    var is_ok = !merged_lat.lost_samples and !merged_ttfb.lost_samples and total_errs.total() == 0 and total_ok > 0 and (!spec.keep_alive or reuse_ok) and
         (scheduled == 0 or total_ok == scheduled);
     if (scheduled > 0 and total_ok != scheduled and first_err.len == 0) first_err = "missed_offered_load";
     if (driver.cfg.metrics and !target.is_httpz and !std.mem.eql(u8, phase_name, "warmup")) {
@@ -1805,7 +1649,31 @@ fn throughputTarget(base_name: []const u8, workload: []const u8) f64 {
     return if (compare_httpz and must_beat) 1.0 else 0.95;
 }
 
-fn emitSummariesAndTables(driver: *Driver, suites: SuiteFlags, base_name: []const u8) void {
+fn orderEffect(driver: *Driver, key: WorkloadKey, base_name: []const u8) !order.Effect {
+    if (std.mem.eql(u8, base_name, "candidate")) return .{};
+    const by_pair = try driver.gpa.alloc([2]?*const StoredSample, driver.cfg.pairs);
+    defer driver.gpa.free(by_pair);
+    @memset(by_pair, .{ null, null });
+    for (driver.samples.items) |*s| {
+        if (!s.ok or !std.mem.eql(u8, s.workload, key.workload) or !std.mem.eql(u8, s.phase, key.phase)) continue;
+        if (std.mem.eql(u8, s.build, base_name)) by_pair[s.paired_run_id][0] = s;
+        if (std.mem.eql(u8, s.build, "candidate")) by_pair[s.paired_run_id][1] = s;
+    }
+    var observations: std.ArrayList(order.Observation) = .empty;
+    defer observations.deinit(driver.gpa);
+    for (by_pair) |pair| {
+        const b = pair[0] orelse continue;
+        const c = pair[1] orelse continue;
+        try observations.append(driver.gpa, .{
+            .baseline_first = b.order_index < c.order_index,
+            .rps_ratio = if (b.rps > 0) c.rps / b.rps else 0,
+            .p99_ratio = if (b.p99_us > 0) c.p99_us / b.p99_us else 0,
+        });
+    }
+    return order.inspect(driver.gpa, observations.items);
+}
+
+fn emitSummariesAndTables(driver: *Driver, suites: SuiteFlags, base_name: []const u8) !void {
     const io = driver.io;
     const gpa = driver.gpa;
 
@@ -1839,11 +1707,15 @@ fn emitSummariesAndTables(driver: *Driver, suites: SuiteFlags, base_name: []cons
         else
             null;
 
-        const any_inc = rps_s.pairs < driver.cfg.pairs or rps_s.inconclusive or cpu_s.inconclusive or p99_s.inconclusive;
+        const effect = try orderEffect(driver, k, base_name);
+        if (effect.sensitive) common.logStderr(io, "[warn] {s}/{s} vs {s} depends on run order\n", .{ k.workload, k.phase, base_name });
+        const any_inc = effect.sensitive or rps_s.pairs < driver.cfg.pairs or rps_s.inconclusive or cpu_s.inconclusive or p99_s.inconclusive;
         const notes: []const u8 = if (c_fails > 0)
             "candidate_failures"
         else if (b_fails > 0)
             "baseline_failures_retained"
+        else if (effect.sensitive)
+            "order_sensitive"
         else if (rps_s.pairs < 2)
             "single_pair_ci_inconclusive"
         else if (any_inc)
@@ -1852,6 +1724,8 @@ fn emitSummariesAndTables(driver: *Driver, suites: SuiteFlags, base_name: []cons
             "ok";
 
         driver.out.emit(gpa, SummaryRecord{
+            .order_effect = effect,
+            .order_sensitive = effect.sensitive,
             .revision = driver.revision,
             .workload = k.workload,
             .phase = k.phase,
@@ -2121,12 +1995,17 @@ fn nextArg(args: *std.process.Args.Iterator, flag: []const u8) ![]const u8 {
 }
 
 pub fn main(init: std.process.Init) !void {
+    return run(init, false);
+}
+
+pub fn run(init: std.process.Init, subcommand: bool) !void {
     const io = init.io;
     const gpa = init.gpa;
 
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, gpa);
     defer args.deinit();
     _ = args.next();
+    if (subcommand) _ = args.next();
 
     var cfg = Config{};
     while (args.next()) |arg| {
@@ -2163,6 +2042,16 @@ pub fn main(init: std.process.Init) !void {
             cfg.revision = try nextArg(&args, arg);
         } else if (std.mem.eql(u8, arg, "--seed")) {
             cfg.seed = try std.fmt.parseInt(u64, try nextArg(&args, arg), 0);
+        } else if (std.mem.eql(u8, arg, "--order")) {
+            const value = try nextArg(&args, arg);
+            cfg.randomized = std.mem.eql(u8, value, "randomized");
+            if (!cfg.randomized and !std.mem.eql(u8, value, "alternating")) return error.InvalidArgument;
+        } else if (std.mem.eql(u8, arg, "--cooldown-ms")) {
+            cfg.cooldown_ms = try std.fmt.parseInt(u32, try nextArg(&args, arg), 10);
+        } else if (std.mem.eql(u8, arg, "--max-time-wait")) {
+            cfg.max_time_wait = try std.fmt.parseInt(usize, try nextArg(&args, arg), 10);
+        } else if (std.mem.eql(u8, arg, "--settle-timeout-ms")) {
+            cfg.settle_timeout_ms = try std.fmt.parseInt(u32, try nextArg(&args, arg), 10);
         } else if (std.mem.eql(u8, arg, "--pairs")) {
             cfg.pairs = try std.fmt.parseInt(usize, try nextArg(&args, arg), 10);
             cfg.pairs_set = true;
@@ -2213,7 +2102,10 @@ pub fn main(init: std.process.Init) !void {
     else
         SuiteFlags.enableAllDefault();
 
-    if (cfg.offered_clients == 0 or cfg.offered_clients > std.math.maxInt(usize) - 32) return error.InvalidArgument;
+    if (cfg.pairs == 0 or cfg.pairs > 1000 or cfg.offered_clients == 0 or cfg.offered_clients > 1024 or
+        cfg.duration_ms > 86_400_000 or cfg.stream_duration_ms > 86_400_000 or
+        !(suites.core or suites.idle or suites.sweep or suites.mixed or suites.offered or suites.edge or suites.streaming))
+        return error.InvalidArgument;
     _ = try Offered.count(cfg.offered_rate, if (cfg.quick) 500 else cfg.duration_ms);
 
     const cand_bin = cfg.candidate_bin orelse {
@@ -2274,15 +2166,16 @@ pub fn main(init: std.process.Init) !void {
         rev, builtin.zig_version_string, cfg.pairs, cfg.duration_ms, cfg.candidate_mode, cfg.candidate_scheduler, cfg.seed,
     });
 
-    for (0..cfg.pairs) |pair_id| {
-        const reverse_order = (pair_id % 2 == 1);
-        common.logStderr(io, "--- pair {d}/{d} (order={s}) ---\n", .{
-            pair_id + 1, cfg.pairs, if (reverse_order) "candidate-first" else "baseline-first",
-        });
-
-        for (0..targets.items.len) |step| {
-            const idx = if (reverse_order) (targets.items.len - 1 - step) else step;
+    const plan = try order.schedule(gpa, targets.items.len, cfg.pairs, cfg.seed, cfg.randomized);
+    defer gpa.free(plan);
+    for (plan, 0..) |positions, pair_id| {
+        for (positions[0..targets.items.len], 0..) |idx, step| {
+            if (cfg.cooldown_ms != 0 and (pair_id != 0 or step != 0))
+                try io.sleep(.fromMilliseconds(cfg.cooldown_ms), .awake);
+            if (cfg.max_time_wait != null) _ = try order.settle(io, cfg.max_time_wait, cfg.settle_timeout_ms);
             const target = targets.items[idx];
+            driver.order_index = step;
+            common.logStderr(io, "--- pair {d}/{d}, position {d}, {s} ---\n", .{ pair_id + 1, cfg.pairs, step + 1, target.name });
             if (suites.core) runCoreSuiteForTarget(&driver, target, pair_id);
             if (suites.idle) runIdleProbeForTarget(&driver, target, pair_id);
             if (suites.sweep) runSweepSuiteForTarget(&driver, target, pair_id);
@@ -2295,10 +2188,11 @@ pub fn main(init: std.process.Init) !void {
 
     // Keep the same candidate samples for both paired comparisons. Each
     // baseline can fail independently and has its own throughput target.
-    if (cfg.httpz_bin != null) emitSummariesAndTables(&driver, suites, "httpz");
-    if (cfg.baseline_bin != null) emitSummariesAndTables(&driver, suites, "baseline");
-    if (cfg.httpz_bin == null and cfg.baseline_bin == null) emitSummariesAndTables(&driver, suites, "candidate");
+    if (cfg.httpz_bin != null) try emitSummariesAndTables(&driver, suites, "httpz");
+    if (cfg.baseline_bin != null) try emitSummariesAndTables(&driver, suites, "baseline");
+    if (cfg.httpz_bin == null and cfg.baseline_bin == null) try emitSummariesAndTables(&driver, suites, "candidate");
 
+    if (driver.out.failed) return error.OutputFailed;
     if (driver.candidate_unexpected_errors > 0) {
         common.logStderr(io, "[FAIL] candidate recorded {d} unexpected errors (baseline errors retained: {d})\n", .{
             driver.candidate_unexpected_errors, driver.baseline_errors,

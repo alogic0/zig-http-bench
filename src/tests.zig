@@ -1,0 +1,98 @@
+const std = @import("std");
+const t = std.testing;
+const Io = std.Io;
+const common = @import("common.zig");
+
+test {
+    _ = @import("runner.zig");
+    _ = @import("worker.zig");
+    _ = @import("order.zig");
+    _ = @import("endpoint.zig");
+    _ = @import("scenario.zig");
+    _ = @import("report.zig");
+}
+
+test "the bounded latency reservoir covers early and late samples" {
+    var lat = common.LatencyRecorder{ .max_stored_samples = 128 };
+    defer lat.deinit(t.allocator);
+    for (0..8192) |i| lat.record(t.allocator, i);
+    try t.expectEqual(8192, lat.count);
+    try t.expectEqual(128, lat.samples.items.len);
+    const result = lat.summarize();
+    try t.expect(result.p50 > 2500 and result.p50 < 5500);
+    try t.expect(result.p99 > 7300);
+    try t.expectEqual(8191, result.max);
+}
+
+fn serve(listener: *Io.net.Server) void {
+    while (listener.accept(t.io)) |stream| {
+        defer stream.close(t.io);
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var reader = stream.reader(t.io, &rbuf);
+        var writer = stream.writer(t.io, &wbuf);
+        var server = std.http.Server.init(&reader.interface, &writer.interface);
+        while (server.receiveHead()) |head| {
+            var req = head;
+            const matched = req.head.method == .POST and std.mem.eql(u8, req.head.target, "/echo?q=one") and req.head.content_length == 4;
+            req.respond(if (matched) "ok" else "missing", .{ .status = if (matched) .created else .not_found }) catch break;
+            if (!req.head.keep_alive) break;
+        } else |_| {}
+    } else |_| {}
+}
+
+fn invoke(a: std.mem.Allocator, dir: Io.Dir, argv: []const []const u8, expected: u8) ![]const u8 {
+    const result = try std.process.run(a, t.io, .{ .cwd = .{ .dir = dir }, .argv = argv, .timeout = common.makeDeadline(t.io, 10000) });
+    errdefer std.debug.print("{s}\n{s}\n", .{ result.stdout, result.stderr });
+    try t.expect(result.term == .exited);
+    try t.expectEqual(expected, result.term.exited);
+    try t.expect(std.mem.indexOf(u8, result.stderr, "secret-test-token") == null);
+    try t.expect(std.mem.indexOf(u8, result.stdout, "secret-test-token") == null);
+    return result.stdout;
+}
+
+test "CLI exercises real sockets, request pacing, reports, failure exits and private headers" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const cli = try Io.Dir.cwd().realPathFileAlloc(t.io, @import("bins").cli, a);
+    var server = try (Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(t.io, .{});
+    defer server.deinit(t.io);
+    var future = try t.io.concurrent(serve, .{&server});
+    defer future.cancel(t.io);
+    const url = try a.print("http://127.0.0.1:{d}/echo?q=one", .{server.socket.address.getPort()});
+    const result = try invoke(a, tmp.dir, &.{ cli, "run", "--url", url, "--baseline", url, "--pairs", "2", "--clients", "1", "--requests", "5", "--rate", "200", "--header", "Authorization: Bearer secret-test-token", "--body", "test", "--expect-status", "201", "--expect-body", "ok" }, 0);
+    var lines = std.mem.tokenizeScalar(u8, result, '\n');
+    for (0..4) |_| {
+        const phase = try std.json.parseFromSliceLeaky(@import("runner.zig").Phase, a, lines.next() orelse return error.NoPhase, .{});
+        try t.expectEqual(5, phase.attempts);
+        try t.expectEqual(5, phase.successes);
+        try t.expectEqual(4, phase.reused_requests);
+        try t.expectEqual(5, phase.scheduled_requests);
+        try t.expect(phase.cpu_us_per_req == null and phase.threads == null);
+    }
+    const summary = try std.json.parseFromSliceLeaky(@import("runner.zig").Summary, a, lines.next() orelse return error.NoSummary, .{});
+    try t.expectEqual(2, summary.valid_pairs);
+    try t.expect(lines.next() == null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "results.ndjson", .data = result });
+    _ = try invoke(a, tmp.dir, &.{ cli, "report", "results.ndjson", "--html", "out.html" }, 0);
+    const html = try tmp.dir.readFileAlloc(t.io, "out.html", a, .limited(2 * 1024 * 1024));
+    try t.expect(std.mem.indexOf(u8, html, "</html>") != null);
+    const fresh = try invoke(a, tmp.dir, &.{ cli, "run", "--url", url, "--clients", "3", "--requests", "7", "--no-keep-alive", "--expect-status", "404" }, 0);
+    const measured = try std.json.parseFromSliceLeaky(@import("runner.zig").Phase, a, fresh, .{});
+    try t.expectEqual(7, measured.successes);
+    try t.expectEqual(0, measured.reused_requests);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "fresh.ndjson", .data = fresh });
+    _ = try invoke(a, tmp.dir, &.{ cli, "check", "fresh.ndjson" }, 0);
+    const combined = try invoke(a, tmp.dir, &.{ cli, "compare", "fresh.ndjson", "fresh.ndjson" }, 0);
+    try t.expect(std.mem.indexOf(u8, combined, "saved_runs") != null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "comparison.ndjson", .data = combined });
+    _ = try invoke(a, tmp.dir, &.{ cli, "check", "comparison.ndjson", "--strict" }, 4);
+    _ = try invoke(a, tmp.dir, &.{ cli, "compare", "results.ndjson", "fresh.ndjson" }, 1);
+    const bad = try invoke(a, tmp.dir, &.{ cli, "run", "--url", url, "--clients", "1", "--requests", "1", "--expect-status", "200" }, 1);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "failed.ndjson", .data = bad });
+    _ = try invoke(a, tmp.dir, &.{ cli, "check", "failed.ndjson" }, 1);
+    _ = try invoke(a, tmp.dir, &.{ cli, "run", "--url", url, "--clients", "0" }, 2);
+}

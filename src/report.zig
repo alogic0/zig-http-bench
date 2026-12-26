@@ -1,0 +1,980 @@
+//! Offline NDJSON reader shared by the HTML report and regression checks.
+//! A failed or truncated run stays inspectable, even when it cannot pass a gate.
+const std = @import("std");
+const common = @import("common.zig");
+const Io = std.Io;
+const Writer = Io.Writer;
+const Allocator = std.mem.Allocator;
+const Text = []const u8;
+const Ratio = common.RatioStats;
+
+fn eq(a: Text, b: Text) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+const Limits = struct {
+    rps: f64 = 0.95,
+    p99: f64 = 1.10,
+    cpu: ?f64 = null,
+    strict: bool = false,
+
+    fn parse(args: []const Text) !Limits {
+        var limits: Limits = .{};
+        var i: usize = 0;
+        while (i < args.len) : (i += 1) {
+            const name = args[i];
+            if (eq(name, "--strict")) {
+                limits.strict = true;
+                continue;
+            }
+            i += 1;
+            if (i == args.len) return error.InvalidArgument;
+            const value = std.fmt.parseFloat(f64, args[i]) catch return error.InvalidArgument;
+            if (!std.math.isFinite(value) or value <= 0) return error.InvalidArgument;
+            if (eq(name, "--min-rps-ratio")) {
+                limits.rps = value;
+            } else if (eq(name, "--max-p99-ratio")) {
+                limits.p99 = value;
+            } else if (eq(name, "--max-cpu-ratio")) {
+                limits.cpu = value;
+            } else return error.InvalidArgument;
+        }
+        return limits;
+    }
+};
+
+const Phase = struct {
+    record_type: Text = "phase",
+    build: Text,
+    workload: Text,
+    phase: Text,
+    paired_run_id: usize,
+    paired: ?bool = null,
+    pairs_total: ?usize = null,
+    scenario_count: ?usize = null,
+    order_index: ?usize = null,
+    successes: u64,
+    rps: f64,
+    latency_us: struct { p50: u64 = 0, p99: u64 },
+    ok: bool,
+    revision: Text = "",
+    zig_version: Text = "",
+    scheduler: Text = "",
+    seed: ?u64 = null,
+    clients: usize = 0,
+    elapsed_ms: f64 = 0,
+    offered_rps: u64 = 0,
+    scheduled_requests: u64 = 0,
+    cpu_us_per_req: ?f64 = null,
+    rss_kib: ?u64 = null,
+    threads: ?usize = null,
+    time_wait_before: ?usize = null,
+    time_wait: ?usize = null,
+    client_cpu_us: ?u64 = null,
+    attempts: ?usize = null,
+    errors_by_stage: common.ErrorsByStage = .{},
+    streaming: bool = false,
+
+    fn errors(p: Phase) u64 {
+        var count: u64 = 0;
+        inline for (@typeInfo(common.ErrorsByStage).@"struct".field_names) |stage| count +|= @field(p.errors_by_stage, stage);
+        return count;
+    }
+
+    fn healthy(p: Phase) bool {
+        if (!p.ok or p.errors() != 0) return false;
+        if (p.scheduled_requests > 0 and p.successes != p.scheduled_requests) return false;
+        return snapshot(p.phase) or (p.successes != 0 and p.rps > 0);
+    }
+};
+
+fn snapshot(phase: Text) bool {
+    return eq(phase, "fresh") or eq(phase, "drained") or eq(phase, "unsupported");
+}
+
+const Summary = struct {
+    record_type: Text = "summary",
+    workload: Text,
+    phase: Text,
+    baseline_build: Text,
+    candidate_build: Text,
+    pairs_total: usize,
+    valid_pairs: usize,
+    baseline_failures: usize = 0,
+    candidate_failures: usize = 0,
+    rps: Ratio,
+    p99_us: Ratio,
+    cpu_us_per_req: ?Ratio = null,
+    notes: Text = "",
+    order_sensitive: bool = false,
+};
+
+const Cycle = struct {
+    cycle: usize,
+    ok: bool,
+    server_active_connections: i64,
+    fds: usize,
+    rss_kib: u64,
+    threads: usize,
+    json_successes: u64,
+    burst_rejected: u64,
+    recovery_ok: u64,
+};
+
+const Soak = struct {
+    revision: Text = "",
+    zig_version: Text = "",
+    scheduler: Text = "",
+    cycles_completed: usize,
+    failed_cycles: usize = 0,
+    total_elapsed_s: f64,
+    total_unexpected_errors: u64,
+    initial_fds: usize,
+    final_fds: usize,
+    idle_cpu_pct: f64,
+    fd_leak_detected: bool = false,
+    rss_growth_detected: bool = false,
+    idle_spin_detected: bool = false,
+    ok: bool,
+
+    fn healthy(s: Soak) bool {
+        return s.ok and s.failed_cycles == 0 and s.total_unexpected_errors == 0 and
+            !s.fd_leak_detected and !s.rss_growth_detected and !s.idle_spin_detected;
+    }
+};
+
+const Verdict = enum {
+    pass,
+    inconclusive,
+    regression,
+    incomplete,
+    failed,
+    unsupported,
+    observed,
+
+    fn label(v: Verdict) Text {
+        return switch (v) {
+            .pass => "Pass",
+            .inconclusive => "Inconclusive",
+            .regression => "Regression",
+            .incomplete => "Incomplete",
+            .failed => "Failed",
+            .unsupported => "Unsupported",
+            .observed => "Observed",
+        };
+    }
+};
+
+const Comparison = struct {
+    data: Summary,
+    verdict: Verdict = .observed,
+    reason: Text = "",
+};
+
+// Use the user's thresholds, not the producer's combined inconclusive flag.
+// That flag also covers other thresholds and optional server CPU readings.
+fn judge(metric: Ratio, threshold: f64, higher_better: bool) Verdict {
+    if (metric.pairs < 2) return .inconclusive;
+    if (higher_better) {
+        if (metric.ci95_high < threshold) return .regression;
+        if (metric.ci95_low >= threshold) return .pass;
+    } else {
+        if (metric.ci95_low > threshold) return .regression;
+        if (metric.ci95_high <= threshold) return .pass;
+    }
+    return .inconclusive;
+}
+
+fn number(n: f64) bool {
+    return std.math.isFinite(n) and n >= 0;
+}
+
+fn labelSafe(text: Text) bool {
+    if (text.len == 0) return false;
+    for (text) |ch| if (std.ascii.isControl(ch)) return false;
+    return true;
+}
+
+fn validRatio(metric: Ratio) bool {
+    if (!number(metric.baseline_median) or !number(metric.candidate_median) or !number(metric.ratio_median) or
+        !number(metric.ci95_low) or !number(metric.ci95_high)) return false;
+    if (metric.pairs == 0) return true;
+    return (metric.baseline_median > 0 or metric.ci95_high > 0) and
+        metric.ci95_low <= metric.ratio_median and metric.ratio_median <= metric.ci95_high;
+}
+
+const Series = struct {
+    ids: std.AutoHashMapUnmanaged(usize, void) = .empty,
+    failed: bool = false,
+    covered: bool = false,
+    duplicate: bool = false,
+    highest: usize = 0,
+    expected: ?usize = null,
+
+    fn complete(s: Series, expected: usize) bool {
+        return !s.duplicate and s.ids.count() == expected and s.highest < expected and
+            (s.expected orelse expected) == expected;
+    }
+};
+
+fn key(a: Allocator, build: Text, workload: Text, phase: Text) !Text {
+    return std.fmt.allocPrint(a, "{d}/{s}{d}/{s}{s}", .{ build.len, build, workload.len, workload, phase });
+}
+
+const Data = struct {
+    phases: std.ArrayList(Phase) = .empty,
+    comparisons: std.ArrayList(Comparison) = .empty,
+    cycles: std.ArrayList(Cycle) = .empty,
+    soak: ?Soak = null,
+    series: std.StringHashMapUnmanaged(Series) = .empty,
+    builds: std.StringHashMapUnmanaged(bool) = .empty,
+    invalid_line: usize = 0,
+    gap: ?Text = null,
+    failed_phases: usize = 0,
+    failed_cycles: usize = 0,
+    measured: usize = 0,
+    requests: u64 = 0,
+    max_rps: f64 = 0,
+    max_p99: u64 = 0,
+    passes: usize = 0,
+    uncertain: usize = 0,
+    regressions: usize = 0,
+    failed_comparisons: usize = 0,
+
+    fn addPhase(d: *Data, a: Allocator, p: Phase) !void {
+        if (!labelSafe(p.build) or !labelSafe(p.workload) or !labelSafe(p.phase) or !number(p.rps) or
+            !number(p.elapsed_ms) or !number(p.cpu_us_per_req orelse 0)) return error.InvalidRecord;
+        if (d.phases.items.len > 0) {
+            const first = d.phases.items[0];
+            if (first.paired != p.paired or first.scenario_count != p.scenario_count or
+                first.pairs_total != p.pairs_total) return error.InvalidRecord;
+        }
+        try d.phases.append(a, p);
+        try d.builds.put(a, p.build, p.streaming);
+        if (!p.healthy()) d.failed_phases += 1;
+        if (eq(p.phase, "warmup")) return;
+        const entry = try d.series.getOrPut(a, try key(a, p.build, p.workload, p.phase));
+        if (!entry.found_existing) entry.value_ptr.* = .{ .expected = p.pairs_total };
+        const s = entry.value_ptr;
+        if ((try s.ids.getOrPut(a, p.paired_run_id)).found_existing) s.duplicate = true;
+        s.failed = s.failed or !p.healthy();
+        s.highest = @max(s.highest, p.paired_run_id);
+        if (!snapshot(p.phase)) {
+            d.measured += 1;
+            d.requests +|= p.successes;
+        }
+        d.max_rps = @max(d.max_rps, p.rps);
+        d.max_p99 = @max(d.max_p99, p.latency_us.p99);
+    }
+
+    fn parseLine(d: *Data, a: Allocator, line: Text) !void {
+        const opts = std.json.ParseOptions{ .ignore_unknown_fields = true };
+        const header = try std.json.parseFromSliceLeaky(struct { record_type: Text }, a, line, opts);
+        const kind = header.record_type;
+        if (eq(kind, "phase")) {
+            try d.addPhase(a, try std.json.parseFromSliceLeaky(Phase, a, line, opts));
+        } else if (eq(kind, "summary")) {
+            const s = try std.json.parseFromSliceLeaky(Summary, a, line, opts);
+            if (!labelSafe(s.workload) or !labelSafe(s.phase) or !labelSafe(s.baseline_build) or !labelSafe(s.candidate_build) or
+                s.valid_pairs > s.pairs_total or !validRatio(s.rps) or !validRatio(s.p99_us) or
+                !validRatio(s.cpu_us_per_req orelse .{})) return error.InvalidRecord;
+            try d.comparisons.append(a, .{ .data = s });
+        } else if (eq(kind, "soak_cycle")) {
+            const c = try std.json.parseFromSliceLeaky(Cycle, a, line, opts);
+            if (c.cycle != d.cycles.items.len or d.soak != null) d.gap = "Missing or repeated soak cycle";
+            if (!c.ok or c.server_active_connections != 0) d.failed_cycles += 1;
+            try d.cycles.append(a, c);
+        } else if (eq(kind, "soak_summary")) {
+            if (d.soak != null) return error.InvalidRecord;
+            const s = try std.json.parseFromSliceLeaky(Soak, a, line, opts);
+            if (!number(s.total_elapsed_s) or !number(s.idle_cpu_pct)) return error.InvalidRecord;
+            d.soak = s;
+        } else if (!eq(kind, "metrics")) return error.InvalidRecord;
+    }
+
+    fn compare(d: *Data, a: Allocator, row: *Comparison, limits: Limits) !Verdict {
+        const s = row.data;
+        const base = d.series.getPtr(try key(a, s.baseline_build, s.workload, s.phase));
+        const cand = d.series.getPtr(try key(a, s.candidate_build, s.workload, s.phase));
+        if (base) |b| {
+            if (b.covered and b != cand) d.gap = "Duplicate comparison summary";
+            b.covered = true;
+        }
+        if (cand) |c| c.covered = true;
+        if (s.baseline_failures != 0 or s.candidate_failures != 0 or
+            (base != null and base.?.failed) or (cand != null and cand.?.failed))
+        {
+            row.reason = "Failed phase";
+            return .failed;
+        }
+        if (snapshot(s.phase) or eq(s.phase, "warmup")) return .observed;
+        // The fixture omits the larger streaming uploads for targets without
+        // streaming support, but emits a summary for every workload key.
+        if (eq(s.notes, "unsupported") or (base == null and cand != null and s.valid_pairs == 0 and
+            !(d.builds.get(s.baseline_build) orelse true) and
+            (eq(s.workload, "stream_upload_1m") or eq(s.workload, "stream_upload_16m")))) return .unsupported;
+        if (base == null or cand == null or s.valid_pairs != s.pairs_total or
+            !base.?.complete(s.pairs_total) or !cand.?.complete(s.pairs_total) or
+            s.rps.pairs != s.pairs_total or s.p99_us.pairs != s.pairs_total)
+        {
+            row.reason = "Missing or duplicate pairs";
+            return .incomplete;
+        }
+        if (eq(s.baseline_build, s.candidate_build)) return .observed;
+        if (s.order_sensitive) {
+            row.reason = "Run order affects results";
+            return .inconclusive;
+        }
+        const cpu = s.cpu_us_per_req orelse Ratio{};
+        const gates = [_]Verdict{
+            judge(s.rps, limits.rps, true),
+            judge(s.p99_us, limits.p99, false),
+            if (limits.cpu) |cap| if (cpu.pairs == s.pairs_total) judge(cpu, cap, false) else .inconclusive else .pass,
+        };
+        const names = [_]Text{ "Throughput", "p99 latency", "CPU / request" };
+        for (gates, names) |gate, name| {
+            if (gate == .regression) {
+                row.reason = name;
+                return .regression;
+            }
+        }
+        for (gates, names) |gate, name| {
+            if (gate == .inconclusive) {
+                row.reason = if (s.valid_pairs < 2) "Only one pair" else if (limits.cpu != null and cpu.pairs != s.pairs_total) "CPU unavailable" else name;
+                return .inconclusive;
+            }
+        }
+        return .pass;
+    }
+
+    fn analyze(a: Allocator, input: Text, limits: Limits) !Data {
+        var d: Data = .{};
+        var lines = std.mem.splitScalar(u8, input, '\n');
+        var number_line: usize = 0;
+        while (lines.next()) |raw| {
+            number_line += 1;
+            const line = std.mem.trim(u8, raw, " \t\r");
+            if (line.len == 0) continue;
+            d.parseLine(a, line) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                if (d.invalid_line == 0) d.invalid_line = number_line;
+            };
+        }
+        if (d.phases.items.len == 0 and d.cycles.items.len == 0 and d.comparisons.items.len == 0 and d.soak == null)
+            return if (d.invalid_line > 0) error.InvalidRecord else error.EmptyInput;
+        if (d.cycles.items.len > 0 or d.soak != null) {
+            if (d.soak == null or d.cycles.items.len == 0 or d.soak.?.cycles_completed != d.cycles.items.len)
+                d.gap = "Incomplete soak or missing final summary";
+        }
+        if ((d.phases.items.len > 0 or d.comparisons.items.len > 0) and d.measured == 0) d.gap = "No measured phases";
+        if (d.phases.items.len > 0) {
+            const first = d.phases.items[0];
+            if (first.paired) |paired| {
+                const targets: usize = if (paired) 2 else 1;
+                if (d.builds.count() != targets) d.gap = "Missing or unexpected benchmark target";
+            }
+            if (first.scenario_count) |count| {
+                if (d.series.count() != count *| d.builds.count()) d.gap = "Missing or repeated scenarios";
+            }
+        }
+        for (d.comparisons.items) |*row| {
+            row.verdict = try d.compare(a, row, limits);
+            switch (row.verdict) {
+                .pass => d.passes += 1,
+                .inconclusive => d.uncertain += 1,
+                .regression => d.regressions += 1,
+                .failed => d.failed_comparisons += 1,
+                .incomplete => d.gap = "Missing or duplicate pairs",
+                .observed, .unsupported => {},
+            }
+        }
+        var it = d.series.valueIterator();
+        while (it.next()) |s| {
+            if (d.builds.count() > 1 and !s.covered) d.gap = "Missing comparison summaries";
+            if (!s.complete(s.ids.count())) d.gap = "Missing or duplicate run IDs";
+        }
+        return d;
+    }
+
+    fn verdict(d: *const Data) Verdict {
+        if (d.invalid_line != 0 or d.gap != null) return .incomplete;
+        if (d.failed_phases != 0 or d.failed_cycles != 0 or d.failed_comparisons != 0 or
+            (d.soak != null and !d.soak.?.healthy())) return .failed;
+        if (d.regressions != 0) return .regression;
+        if (d.uncertain != 0) return .inconclusive;
+        return .pass;
+    }
+
+    fn pairedRun(d: *const Data) bool {
+        if (d.builds.count() > 1) return true;
+        if (d.phases.items.len > 0 and (d.phases.items[0].paired orelse false)) return true;
+        for (d.comparisons.items) |row| {
+            if (!eq(row.data.baseline_build, row.data.candidate_build)) return true;
+        }
+        return false;
+    }
+
+    fn enforce(d: *const Data, strict: bool) !void {
+        if (d.invalid_line != 0) return error.InvalidRecord;
+        switch (d.verdict()) {
+            .incomplete => return error.MissingPairs,
+            .failed => return error.FailedRun,
+            .regression => return error.Regression,
+            .inconclusive => if (strict) return error.Inconclusive,
+            else => {},
+        }
+    }
+};
+
+fn read(io: Io, a: Allocator, path: Text, limits: Limits) !Data {
+    const input = try Io.Dir.cwd().readFileAlloc(io, path, a, .limited(128 * 1024 * 1024));
+    return Data.analyze(a, input, limits);
+}
+
+pub fn check(io: Io, gpa: Allocator, args: []const Text) !void {
+    if (args.len == 0 or args[0].len == 0) return error.InvalidArgument;
+    const limits = try Limits.parse(args[1..]);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const data = try read(io, arena.allocator(), args[0], limits);
+    var buf: [8192]u8 = undefined;
+    var stdout = Io.File.stdout().writerStreaming(io, &buf);
+    const w = &stdout.interface;
+    if (data.pairedRun()) {
+        try w.print("Paired 95% intervals, candidate / baseline. Minimum RPS {d}, maximum p99 {d}", .{ limits.rps, limits.p99 });
+        if (limits.cpu) |cpu| try w.print(", maximum CPU per request {d}", .{cpu});
+        try w.writeAll(".\n");
+    }
+    if (data.invalid_line != 0) try w.print("Invalid NDJSON record on line {d}\n", .{data.invalid_line});
+    if (data.gap) |reason| try w.print("{s}\n", .{reason});
+    for (data.phases.items) |p| {
+        if (!p.healthy()) try w.print("Failed {s} {s}/{s} run {d} ({d} errors)\n", .{ p.build, p.workload, p.phase, p.paired_run_id, p.errors() });
+    }
+    for (data.comparisons.items) |row| {
+        if (row.verdict == .observed or row.verdict == .unsupported) continue;
+        const s = row.data;
+        try w.print("{s} {s} vs {s}  {s}/{s}  pairs {d}/{d}  RPS [{d:.3}, {d:.3}]  p99 [{d:.3}, {d:.3}]", .{
+            row.verdict.label(), s.candidate_build, s.baseline_build,  s.workload,         s.phase, s.valid_pairs, s.pairs_total,
+            s.rps.ci95_low,      s.rps.ci95_high,   s.p99_us.ci95_low, s.p99_us.ci95_high,
+        });
+        if (limits.cpu != null) {
+            const cpu = s.cpu_us_per_req orelse Ratio{};
+            if (cpu.pairs == s.pairs_total and cpu.pairs > 0) {
+                try w.print("  CPU [{d:.3}, {d:.3}]", .{ cpu.ci95_low, cpu.ci95_high });
+            } else try w.writeAll("  CPU unavailable");
+        }
+        if (row.reason.len != 0) try w.print("  {s}", .{row.reason});
+        try w.writeByte('\n');
+    }
+    if (data.builds.count() == 1 and !data.pairedRun()) try w.writeAll("Single target, correctness checks only. No baseline comparison.\n");
+    if (data.soak) |s| {
+        if (!s.healthy()) try w.print("Soak failed, {d} unexpected errors, FD leak {any}, memory growth {any}, idle spin {any}\n", .{ s.total_unexpected_errors, s.fd_leak_detected, s.rss_growth_detected, s.idle_spin_detected });
+    }
+    try w.print("{s} — {d} measured phases, {d} failed phases, {d} soak cycles ({d} failed), {d} comparisons passed, {d} regressions, {d} inconclusive\n", .{
+        data.verdict().label(), data.measured, data.failed_phases, data.cycles.items.len, data.failed_cycles, data.passes, data.regressions, data.uncertain,
+    });
+    try w.flush();
+    try data.enforce(limits.strict);
+}
+
+fn escape(w: *Writer, value: Text) !void {
+    var start: usize = 0;
+    for (value, 0..) |c, i| {
+        const replacement: Text = switch (c) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            39 => "&#39;",
+            0...31, 127 => " ",
+            else => continue,
+        };
+        try w.writeAll(value[start..i]);
+        try w.writeAll(replacement);
+        start = i + 1;
+    }
+    try w.writeAll(value[start..]);
+}
+
+fn pill(w: *Writer, v: Verdict) !void {
+    try w.print("<span class='pill {s}'>{s}</span>", .{ @tagName(v), v.label() });
+}
+
+fn stat(w: *Writer, label: Text, n: u64, class: Text) !void {
+    try w.print("<div class='{s}'><dt>{s}</dt><dd>{d}</dd></div>", .{ class, label, n });
+}
+
+fn position(value: f64) f64 {
+    return if (value <= 0.5) 0 else if (value >= 2) 100 else 50 + @log2(value) * 50;
+}
+
+fn plot(w: *Writer, r: Ratio, threshold: ?f64, higher_better: bool, sensitive: bool) !void {
+    if (r.pairs == 0) return w.writeAll("<td>—</td>");
+    const color = if (sensitive) "inconclusive" else if (threshold) |limit| @tagName(judge(r, limit, higher_better)) else "";
+    try w.print("<td class='ratio {s}'><b>{d:.3}×</b>", .{ color, r.ratio_median });
+    if (r.pairs >= 2) try w.print("<span>[{d:.3}, {d:.3}]</span>", .{ r.ci95_low, r.ci95_high });
+    const left = position(r.ci95_low);
+    try w.print("<div class='plot' aria-hidden='true'><i style='left:{d:.2}%;width:{d:.2}%'></i><em style='left:{d:.2}%'></em></div>", .{
+        left, position(r.ci95_high) - left, position(r.ratio_median),
+    });
+    try w.print("<small>{d:.2} → {d:.2}</small></td>", .{ r.baseline_median, r.candidate_median });
+}
+
+fn workloadCell(w: *Writer, name: Text, phase: Text, target: Text) !void {
+    try w.writeAll("<th scope='row'>");
+    try escape(w, name);
+    if (!eq(phase, "measure")) {
+        try w.writeAll(" · ");
+        try escape(w, phase);
+    }
+    try w.writeAll("<small>");
+    try escape(w, target);
+}
+
+fn renderComparisons(w: *Writer, d: *const Data) !void {
+    try w.writeAll(
+        \\<section><div class="bar"><div><h2>Paired comparisons</h2>
+        \\<p>Candidate divided by baseline. Dots mark median ratios and bars show 95% intervals.
+        \\The center is 1× on a log scale from 0.5× to 2×. Values outside the scale sit at its edges.</p></div>
+        \\<div class="tools" hidden><input type="search" placeholder="Find a workload" aria-label="Filter comparison rows">
+        \\<label><input type="checkbox"> Needs review</label><output aria-live="polite"></output></div></div>
+        \\<div class="table" tabindex="0" role="region" aria-label="Paired performance results">
+        \\<table><thead><tr><th>Workload</th><th>Pairs</th><th>Requests/s ↑</th><th>p99 · µs ↓</th><th>CPU · µs/req ↓</th><th>Verdict</th></tr></thead><tbody>
+    );
+    for (d.comparisons.items) |row| {
+        const s = row.data;
+        if (eq(s.baseline_build, s.candidate_build) or row.verdict == .observed) continue;
+        try w.print("<tr data-review='{s}' class='{s}'>", .{
+            if (row.verdict == .pass or row.verdict == .unsupported) "no" else "yes",
+            if (s.order_sensitive) "order" else "",
+        });
+        try workloadCell(w, s.workload, s.phase, s.baseline_build);
+        try w.writeAll(" → ");
+        try escape(w, s.candidate_build);
+        try w.print("</small></th><td>{d} / {d}</td>", .{ s.valid_pairs, s.pairs_total });
+        if (row.verdict == .unsupported or row.verdict == .incomplete or row.verdict == .failed) {
+            try w.writeAll("<td colspan='3'>No reliable comparison</td>");
+        } else {
+            try plot(w, s.rps, (Limits{}).rps, true, s.order_sensitive);
+            try plot(w, s.p99_us, (Limits{}).p99, false, s.order_sensitive);
+            try plot(w, s.cpu_us_per_req orelse .{}, null, false, false);
+        }
+        try w.writeAll("<td>");
+        try pill(w, row.verdict);
+        if (row.reason.len > 0) try w.print("<small class='warn'>{s}</small>", .{row.reason});
+        try w.writeAll("</td></tr>");
+    }
+    try w.writeAll(
+        \\</tbody></table></div><div class="note">Absolute medians appear below each chart, baseline → candidate.
+        \\A pass requires the throughput interval at or above 0.95× and the p99 interval at or below 1.10×.
+        \\CPU is informational. One pair, a threshold-crossing interval or a run-order effect leaves a result inconclusive.
+        \\A dash means no measurement was available.</div></section>
+    );
+}
+
+fn meter(w: *Writer, value: f64, maximum: f64, latency: bool) !void {
+    const width = if (maximum > 0) 100 * @min(1, value / maximum) else 0;
+    try w.print("<div aria-hidden='true' class='meter{s}'><i style='width:{d:.2}%'></i></div>", .{ if (latency) " time" else "", width });
+}
+
+fn renderPhases(w: *Writer, d: *const Data, collapse: bool) !void {
+    if (collapse) {
+        try w.writeAll("<details><summary>Individual measurements</summary>");
+    } else {
+        try w.writeAll("<section><div class='bar'><h2>Individual measurements</h2></div>");
+    }
+    try w.writeAll(
+        \\<div class="table" tabindex="0" role="region" aria-label="Individual measurements">
+        \\<table><thead><tr><th>Workload</th><th>Run ID</th><th>Clients</th><th>Successes</th>
+        \\<th>Requests/s</th><th>p50 · µs</th><th>p99 · µs</th><th>Server CPU · µs/req</th><th>RSS · KiB</th><th>Threads</th><th>TIME_WAIT</th><th>Result</th></tr></thead><tbody>
+    );
+    for (d.phases.items) |p| {
+        if (eq(p.phase, "warmup") and p.healthy()) continue;
+        try w.writeAll("<tr>");
+        try workloadCell(w, p.workload, p.phase, p.build);
+        if (p.scheduler.len != 0 and !eq(p.scheduler, p.build)) {
+            try w.writeAll(" · ");
+            try escape(w, p.scheduler);
+        }
+        if (p.offered_rps != 0) try w.print(" · {d} req/s offered", .{p.offered_rps});
+        try w.print("</small></th><td>{d}", .{p.paired_run_id});
+        if (p.order_index) |idx| try w.print("<small>Order {d}</small>", .{idx +| 1});
+        try w.print("</td><td>{d}</td><td>{d}", .{ p.clients, p.successes });
+        if (p.attempts) |n| try w.print("<small>{d} attempts</small>", .{n});
+        try w.writeAll("</td>");
+        if (snapshot(p.phase)) {
+            try w.writeAll("<td colspan='4'>Resource snapshot</td>");
+        } else {
+            try w.print("<td><b>{d:.2}</b>", .{p.rps});
+            try meter(w, p.rps, d.max_rps, false);
+            try w.print("</td><td>{d}</td><td><b>{d}</b>", .{ p.latency_us.p50, p.latency_us.p99 });
+            try meter(w, @floatFromInt(p.latency_us.p99), @floatFromInt(d.max_p99), true);
+            try w.writeAll("</td>");
+            if (p.cpu_us_per_req) |cpu| try w.print("<td>{d:.2}", .{cpu}) else try w.writeAll("<td>—");
+            if (p.client_cpu_us) |cpu| try w.print("<small>Client {d:.2} ms</small>", .{@as(f64, @floatFromInt(cpu)) / 1000});
+            try w.writeAll("</td>");
+        }
+        if (p.rss_kib) |rss| try w.print("<td>{d}</td>", .{rss}) else try w.writeAll("<td>—</td>");
+        if (p.threads) |threads| try w.print("<td>{d}</td>", .{threads}) else try w.writeAll("<td>—</td>");
+        try w.writeAll("<td>");
+        if (p.time_wait_before) |before| try w.print("{d} → ", .{before});
+        if (p.time_wait) |after| try w.print("{d}", .{after}) else try w.writeAll("—");
+        try w.writeAll("</td><td>");
+        try pill(w, if (p.healthy()) .pass else .failed);
+        inline for (@typeInfo(common.ErrorsByStage).@"struct".field_names) |stage| {
+            const errors = @field(p.errors_by_stage, stage);
+            if (errors > 0) try w.print("<small>{s} · {d}</small>", .{ stage, errors });
+        }
+        if (p.scheduled_requests != 0 and p.scheduled_requests != p.successes)
+            try w.print("<small>{d} scheduled</small>", .{p.scheduled_requests});
+        try w.writeAll("</td></tr>");
+    }
+    try w.writeAll(
+        \\</tbody></table></div><div class='note'>Bars are relative to the largest measured value in each column.
+        \\Order 1 ran first. Client CPU is the total for the phase. TIME_WAIT counts cover the entire host,
+        \\with before → after values when available. Successful warmups are omitted. A dash indicates an unavailable reading.</div>
+    );
+    try w.writeAll(if (collapse) "</details>" else "</section>");
+}
+
+fn renderSoak(w: *Writer, d: *const Data) !void {
+    try w.writeAll("<section><div class='bar'><div><h2>Recovery after each cycle</h2>");
+    if (d.soak) |s| {
+        try w.print("<p>{d:.1} s elapsed · {d} → {d} file descriptors · {d:.3}% idle CPU · {d} unexpected errors</p>", .{ s.total_elapsed_s, s.initial_fds, s.final_fds, s.idle_cpu_pct, s.total_unexpected_errors });
+        if (s.fd_leak_detected) try w.writeAll("<p>File descriptor leak detected.</p>");
+        if (s.rss_growth_detected) try w.writeAll("<p>Sustained memory growth detected.</p>");
+        if (s.idle_spin_detected) try w.writeAll("<p>Excess idle CPU detected.</p>");
+    }
+    try w.writeAll(
+        \\</div></div><div class="table" tabindex="0" role="region" aria-label="Soak measurements">
+        \\<table><thead><tr><th>Cycle ID</th><th>JSON requests</th><th>Rejected</th><th>Recovery</th><th>Active</th><th>FDs</th><th>RSS · KiB</th><th>Threads</th><th>Result</th></tr></thead><tbody>
+    );
+    var maximum: u64 = 0;
+    for (d.cycles.items) |cycle| maximum = @max(maximum, cycle.rss_kib);
+    for (d.cycles.items) |c| {
+        try w.print("<tr><th scope='row'>{d}</th><td>{d}</td><td>{d}</td><td>{d}</td>", .{ c.cycle, c.json_successes, c.burst_rejected, c.recovery_ok });
+        if (c.server_active_connections < 0) try w.writeAll("<td>Missing</td>") else try w.print("<td>{d}</td>", .{c.server_active_connections});
+        try w.print("<td>{d}</td><td>{d}", .{ c.fds, c.rss_kib });
+        try meter(w, @floatFromInt(c.rss_kib), @floatFromInt(maximum), false);
+        try w.print("</td><td>{d}</td><td>", .{c.threads});
+        try pill(w, if (c.ok and c.server_active_connections == 0) .pass else .failed);
+        try w.writeAll("</td></tr>");
+    }
+    try w.writeAll("</tbody></table></div></section>");
+}
+
+fn render(w: *Writer, d: *const Data) !void {
+    const page = @embedFile("report.html");
+    const marker = "<!--content-->";
+    const split = comptime blk: {
+        @setEvalBranchQuota(100_000);
+        break :blk std.mem.indexOf(u8, page, marker).?;
+    };
+    try w.writeAll(page[0..split]);
+    const comparison = d.pairedRun();
+    const has_phases = d.phases.items.len != 0;
+    const has_soak = d.soak != null or d.cycles.items.len > 0;
+    const title: Text = if (comparison) "Performance comparison" else if (has_phases) "HTTP performance" else "Soak &amp; recovery";
+    try w.print("<div class='eyebrow'>Benchmark results</div><div class='heading'><h1>{s}</h1>", .{title});
+    try pill(w, d.verdict());
+    try w.writeAll("</div><p class='id'>");
+    const revision = if (has_phases) d.phases.items[0].revision else if (d.soak) |s| s.revision else "";
+    const version = if (has_phases) d.phases.items[0].zig_version else if (d.soak) |s| s.zig_version else "";
+    if (version.len > 0) {
+        try w.writeAll("Zig ");
+        try escape(w, version);
+    }
+    if (revision.len > 0) {
+        try w.writeAll(" · Revision ");
+        try escape(w, revision);
+    }
+    if (has_phases) {
+        if (d.phases.items[0].seed) |seed| try w.print(" · Seed {d}", .{seed});
+    } else if (d.soak) |s| {
+        if (s.scheduler.len > 0) {
+            try w.writeAll(" · ");
+            try escape(w, s.scheduler);
+        }
+    }
+    try w.writeAll("</p>");
+    if (has_phases and !comparison) try w.writeAll("<p>Single target. The verdict covers request correctness only.</p>");
+    if (d.invalid_line != 0) try w.print("<div class='alert failed'>Malformed record on line {d}. The available measurements are partial.</div>", .{d.invalid_line});
+    if (d.gap) |reason| try w.print("<div class='alert incomplete'>{s}. The run cannot establish a comparison.</div>", .{reason});
+    if (d.failed_phases > 0) try w.print("<div class='alert failed'>{d} failed phases. See individual measurements for error counts by stage.</div>", .{d.failed_phases});
+    try w.writeAll("<dl>");
+    if (comparison) {
+        try stat(w, "Passed", d.passes, "pass");
+        try stat(w, "Inconclusive", d.uncertain, "inconclusive");
+        try stat(w, "Regressions", d.regressions, "regression");
+    }
+    if (has_phases) {
+        if (!comparison) {
+            try stat(w, "Successful requests", d.requests, "");
+            try stat(w, "Highest p99 · µs", d.max_p99, "");
+        }
+        try stat(w, "Measured phases", d.measured, "");
+        try stat(w, "Failed phases", d.failed_phases, if (d.failed_phases == 0) "pass" else "failed");
+    }
+    if (has_soak) {
+        try stat(w, "Cycles", d.cycles.items.len, "");
+        try stat(w, "Failed cycles", d.failed_cycles, if (d.failed_cycles == 0) "pass" else "failed");
+    }
+    try w.writeAll("</dl>");
+    if (comparison and d.comparisons.items.len != 0) try renderComparisons(w, d);
+    if (has_soak) try renderSoak(w, d);
+    if (has_phases) try renderPhases(w, d, comparison and d.gap == null and d.failed_phases == 0);
+    try w.writeAll(page[split + marker.len ..]);
+}
+
+pub fn run(io: Io, gpa: Allocator, args: []const Text) !void {
+    if (args.len != 3 or !eq(args[1], "--html") or args[0].len == 0 or args[2].len == 0) return error.InvalidArgument;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = Io.Dir.cwd();
+    const source = try cwd.realPathFileAlloc(io, args[0], a);
+    if (cwd.realPathFileAlloc(io, args[2], a)) |existing| {
+        if (eq(source, existing)) return error.InvalidArgument;
+    } else |err| if (err != error.FileNotFound) return err;
+    const data = try read(io, a, args[0], .{});
+    var output = try cwd.createFileAtomic(io, args[2], .{ .replace = true });
+    defer output.deinit(io);
+    var buf: [16384]u8 = undefined;
+    var writer = output.file.writerStreaming(io, &buf);
+    try render(&writer.interface, &data);
+    try writer.interface.flush();
+    try output.replace(io);
+}
+
+const t = std.testing;
+const good_phase = Phase{
+    .build = "candidate",
+    .workload = "get",
+    .phase = "measure",
+    .paired_run_id = 0,
+    .successes = 12,
+    .rps = 100,
+    .latency_us = .{ .p99 = 12 },
+    .ok = true,
+};
+
+fn ratio(low: f64, high: f64) Ratio {
+    return .{
+        .pairs = 2,
+        .ci95_low = low,
+        .ci95_high = high,
+        .ratio_median = (low + high) / 2,
+        .baseline_median = 100,
+        .candidate_median = (low + high) * 50,
+    };
+}
+
+const good_summary = Summary{
+    .workload = "get",
+    .phase = "measure",
+    .candidate_build = "candidate",
+    .baseline_build = "baseline",
+    .pairs_total = 2,
+    .valid_pairs = 2,
+    .rps = ratio(0.97, 1.04),
+    .p99_us = ratio(0.98, 1.08),
+};
+
+fn record(out: *Writer, value: anytype) !void {
+    try std.json.Stringify.value(value, .{}, out);
+    try out.writeByte('\n');
+}
+
+fn fixture(a: Allocator, summary: ?Summary) !Text {
+    var input: Writer.Allocating = .init(a);
+    for (0..2) |id| {
+        for ([_]Text{ "baseline", "candidate" }, 0..) |build, position_index| {
+            var p = good_phase;
+            p.build = build;
+            p.paired_run_id = id;
+            p.order_index = position_index ^ id;
+            p.pairs_total = 2;
+            p.scenario_count = 1;
+            p.paired = true;
+            try record(&input.writer, p);
+        }
+    }
+    if (summary) |s| try record(&input.writer, s);
+    return input.written();
+}
+
+test "paired gates use confidence bounds, custom limits and optional CPU" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const input = try fixture(a, good_summary);
+    const good = try Data.analyze(a, input, .{});
+    try good.enforce(true);
+    try t.expectEqual(1, good.passes);
+    const slow = try Data.analyze(a, input, .{ .rps = 1.05 });
+    try t.expectError(error.Regression, slow.enforce(false));
+    const late = try Data.analyze(a, input, .{ .p99 = 0.97 });
+    try t.expectError(error.Regression, late.enforce(false));
+    const uncertain = try Data.analyze(a, input, .{ .p99 = 1.02 });
+    try uncertain.enforce(false);
+    try t.expectError(error.Inconclusive, uncertain.enforce(true));
+    const missing = try Data.analyze(a, input, .{ .cpu = 1.1 });
+    try t.expectError(error.Inconclusive, missing.enforce(true));
+    var cpu = good_summary;
+    cpu.cpu_us_per_req = ratio(1.12, 1.15);
+    const measured = try fixture(a, cpu);
+    try (try Data.analyze(a, measured, .{})).enforce(true);
+    try t.expectError(error.Regression, (try Data.analyze(a, measured, .{ .cpu = 1.1 })).enforce(false));
+}
+
+test "an order effect or one pair cannot establish a difference" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var summary = good_summary;
+    summary.order_sensitive = true;
+    summary.rps = ratio(0.48, 0.65);
+    const data = try Data.analyze(a, try fixture(a, summary), .{});
+    try t.expectError(error.Inconclusive, data.enforce(true));
+    var html: Writer.Allocating = .init(a);
+    try render(&html.writer, &data);
+    try t.expect(std.mem.indexOf(u8, html.written(), "Run order affects results") != null);
+    var one = summary.rps;
+    one.pairs = 1;
+    try t.expectEqual(Verdict.inconclusive, judge(one, 0.95, true));
+}
+
+test "missing summaries, partial comparisons and repeated run IDs fail even without strict" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw = try fixture(a, null);
+    const first = raw[0 .. std.mem.indexOfScalar(u8, raw, '\n').? + 1];
+    for ([_]Text{ first, raw, raw[first.len..], try std.mem.concat(a, u8, &.{ raw, first }) }) |truncated| {
+        const data = try Data.analyze(a, truncated, .{});
+        try t.expectError(error.MissingPairs, data.enforce(false));
+    }
+    var summary = good_summary;
+    summary.valid_pairs = 1;
+    const data = try Data.analyze(a, try fixture(a, summary), .{});
+    try t.expectError(error.MissingPairs, data.enforce(false));
+    var p = good_phase;
+    p.scenario_count = 2;
+    const partial = try Data.analyze(a, try std.json.Stringify.valueAlloc(a, p, .{}), .{});
+    try t.expectError(error.MissingPairs, partial.enforce(false));
+}
+
+test "single-target correctness, failed warmups, stage errors and scheduled drops" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw = try std.json.Stringify.valueAlloc(a, good_phase, .{});
+    const single = try Data.analyze(a, raw, .{});
+    try single.enforce(true);
+    var p = good_phase;
+    p.errors_by_stage.timeout = 2;
+    try t.expectError(error.FailedRun, (try Data.analyze(a, try std.json.Stringify.valueAlloc(a, p, .{}), .{})).enforce(false));
+    p.errors_by_stage = .{};
+    p.scheduled_requests = 20;
+    try t.expectError(error.FailedRun, (try Data.analyze(a, try std.json.Stringify.valueAlloc(a, p, .{}), .{})).enforce(false));
+    p = good_phase;
+    p.phase = "warmup";
+    p.ok = false;
+    var input: Writer.Allocating = .init(a);
+    try record(&input.writer, p);
+    try record(&input.writer, good_phase);
+    try t.expectError(error.FailedRun, (try Data.analyze(a, input.written(), .{})).enforce(false));
+}
+
+test "unavailable streaming targets and idle resource snapshots do not create regressions" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var input: Writer.Allocating = .init(a);
+    var p = good_phase;
+    p.phase = "fresh";
+    p.successes = 0;
+    p.rps = 0;
+    try record(&input.writer, p);
+    p.build = "baseline";
+    try record(&input.writer, p);
+    var s = good_summary;
+    s.phase = "fresh";
+    s.pairs_total = 1;
+    s.valid_pairs = 0;
+    s.rps = .{};
+    s.p99_us = .{};
+    try record(&input.writer, s);
+    p = good_phase;
+    p.workload = "stream_upload_1m";
+    p.streaming = true;
+    try record(&input.writer, p);
+    s.workload = p.workload;
+    s.phase = p.phase;
+    try record(&input.writer, s);
+    const d = try Data.analyze(a, input.written(), .{});
+    try d.enforce(true);
+    try t.expectEqual(Verdict.observed, d.comparisons.items[0].verdict);
+    try t.expectEqual(Verdict.unsupported, d.comparisons.items[1].verdict);
+    try t.expectEqual(0, d.passes);
+}
+
+test "soak cycle and summary must both be healthy" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cycle =
+        \\{"record_type":"soak_cycle","cycle":0,"ok":true,"server_active_connections":0,"fds":14,"threads":6,"rss_kib":1000,"json_successes":12,"burst_rejected":8,"recovery_ok":2}
+    ;
+    const failed =
+        \\{"record_type":"soak_summary","cycles_completed":1,"failed_cycles":0,"total_elapsed_s":20,"total_unexpected_errors":0,"initial_fds":14,"final_fds":14,"idle_cpu_pct":0.5,"rss_growth_detected":true,"ok":true}
+    ;
+    try t.expectError(error.MissingPairs, (try Data.analyze(a, cycle, .{})).enforce(false));
+    const d = try Data.analyze(a, cycle ++ "\n" ++ failed, .{});
+    try t.expectError(error.FailedRun, d.enforce(false));
+    var output: Writer.Allocating = .init(a);
+    try render(&output.writer, &d);
+    try t.expect(std.mem.indexOf(u8, output.written(), "Sustained memory growth") != null);
+}
+
+test "trailing malformed input remains inspectable, labels escape and source is preserved" {
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = good_phase;
+    p.workload = "<script>alert('oops')&</script>";
+    var raw: Writer.Allocating = .init(a);
+    try record(&raw.writer, p);
+    try raw.writer.writeAll("{");
+    const d = try Data.analyze(a, raw.written(), .{});
+    try t.expectError(error.InvalidRecord, d.enforce(false));
+    try tmp.dir.writeFile(io, .{ .sub_path = "input", .data = raw.written() });
+    const input = try tmp.dir.realPathFileAlloc(io, "input", a);
+    const output = try std.mem.concat(a, u8, &.{ input, ".html" });
+    try t.expectError(error.InvalidArgument, run(io, t.allocator, &.{ input, "--html", input }));
+    try run(io, t.allocator, &.{ input, "--html", output });
+    const page = try Io.Dir.cwd().readFileAlloc(io, output, a, .limited(1 << 20));
+    try t.expect(std.mem.indexOf(u8, page, p.workload) == null);
+    try t.expect(std.mem.indexOf(u8, page, "&lt;script&gt;alert(&#39;oops&#39;)&amp;&lt;/script&gt;") != null);
+    try t.expect(std.mem.indexOf(u8, page, "Malformed record on line 2") != null);
+    try t.expect(std.mem.indexOf(u8, page, "</html>") != null);
+}
+
+test "invalid CLI thresholds and malformed or empty input never pass" {
+    try t.expectError(error.InvalidArgument, check(t.io, t.allocator, &.{}));
+    try t.expectError(error.InvalidArgument, Limits.parse(&.{"--other"}));
+    for ([_]Text{ "-0.4", "0", "NaN", "inf", "oops" }) |v| {
+        try t.expectError(error.InvalidArgument, Limits.parse(&.{ "--max-p99-ratio", v }));
+    }
+    const config = try Limits.parse(&.{ "--strict", "--min-rps-ratio", "0.9", "--max-p99-ratio", "1.2", "--max-cpu-ratio", "1.3" });
+    try t.expect(config.strict and config.rps == 0.9 and config.p99 == 1.2 and config.cpu.? == 1.3);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    try t.expectError(error.EmptyInput, Data.analyze(arena.allocator(), " \r\n", .{}));
+    for ([_]Text{ "{", "[]", "{}", "{\"record_type\":\"phase\"}" }) |malformed| {
+        try t.expectError(error.InvalidRecord, Data.analyze(arena.allocator(), malformed, .{}));
+    }
+}

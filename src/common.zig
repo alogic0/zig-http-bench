@@ -45,6 +45,8 @@ pub const LatencyRecorder = struct {
     max_us: u64 = 0,
     count: u64 = 0,
     max_stored_samples: usize = 250_000,
+    lost_samples: bool = false,
+    rng: std.Random.SplitMix64 = .init(0x20261226),
 
     pub fn deinit(self: *LatencyRecorder, gpa: Allocator) void {
         self.samples.deinit(gpa);
@@ -56,21 +58,26 @@ pub const LatencyRecorder = struct {
         const b = bucketIndex(us);
         self.buckets[b] += 1;
         if (self.samples.items.len < self.max_stored_samples) {
-            self.samples.append(gpa, us) catch {};
-        } else {
-            // Deterministic stride replacement so long 30s runs keep bounded memory
-            // while preserving representative distribution across the entire phase.
-            const idx = @as(usize, @intCast(self.count % self.max_stored_samples));
-            self.samples.items[idx] = us;
+            self.samples.append(gpa, us) catch {
+                self.lost_samples = true;
+            };
+        } else if (self.max_stored_samples != 0) {
+            // Reservoir sampling retains observations from the whole run. A
+            // circular buffer would silently measure only its final portion.
+            const idx: usize = @intCast((@as(u128, self.rng.next()) * self.count) >> 64);
+            if (idx < self.samples.items.len) self.samples.items[idx] = us;
         }
     }
 
     pub fn mergeFrom(self: *LatencyRecorder, gpa: Allocator, other: *const LatencyRecorder) void {
+        self.lost_samples = self.lost_samples or other.lost_samples;
         self.count += other.count;
         if (other.max_us > self.max_us) self.max_us = other.max_us;
         for (0..32) |i| self.buckets[i] += other.buckets[i];
         if (other.samples.items.len > 0) {
-            self.samples.appendSlice(gpa, other.samples.items) catch {};
+            self.samples.appendSlice(gpa, other.samples.items) catch {
+                self.lost_samples = true;
+            };
         }
     }
 
@@ -517,16 +524,26 @@ pub const RequestOutcome = struct {
     reused: bool = false,
     fail_stage: ?FailStage = null,
     fail_detail: []const u8 = "",
+
+    fn failure(out: RequestOutcome, stage: FailStage, detail: []const u8) RequestOutcome {
+        var result = out;
+        result.fail_stage = stage;
+        result.fail_detail = detail;
+        return result;
+    }
 };
 
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (needle.len > haystack.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+fn validFieldName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |c| {
+        if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", c) == null) return false;
     }
-    return false;
+    return true;
+}
+
+fn unsignedDecimal(comptime T: type, digits: []const u8) ?T {
+    for (digits) |c| if (!std.ascii.isDigit(c)) return null;
+    return std.fmt.parseUnsigned(T, digits, 10) catch null;
 }
 
 pub const HttpConn = struct {
@@ -542,6 +559,10 @@ pub const HttpConn = struct {
     pub fn connect(io: Io, port: u16, rbuf: []u8) !HttpConn {
         const addr: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
         const stream = try addr.connect(io, .{ .mode = .stream });
+        return fromStream(io, stream, rbuf);
+    }
+
+    pub fn fromStream(io: Io, stream: Stream, rbuf: []u8) HttpConn {
         const one: c_int = 1;
         _ = linux.setsockopt(
             stream.socket.handle,
@@ -577,6 +598,9 @@ pub const HttpConn = struct {
     }
 
     fn fillMore(self: *HttpConn, deadline: Io.Timeout) IoOpResult {
+        if (deadline.toDurationFromNow(self.io)) |left| {
+            if (left.raw.nanoseconds <= 0) return .timeout;
+        }
         if (self.end == self.rbuf.len) {
             self.compact();
             if (self.end == self.rbuf.len) return .{ .err = "ReadBufferFull" };
@@ -596,7 +620,8 @@ pub const HttpConn = struct {
             if (std.mem.indexOfScalar(u8, self.rbuf[self.seek..self.end], '\n')) |rel| {
                 const start = self.seek;
                 self.seek += rel + 1;
-                return .{ .line = self.rbuf[start..self.seek] };
+                if (rel == 0 or self.rbuf[self.seek - 2] != '\r') return .{ .err = "MissingCRLF" };
+                return .{ .line = self.rbuf[start .. self.seek - 2] };
             }
             if (self.end == self.rbuf.len) {
                 self.compact();
@@ -620,6 +645,21 @@ pub const HttpConn = struct {
         timeout_ms: u32,
         start_ts_override: ?Io.Timestamp,
         slow_read_delay_ms: u32,
+    ) RequestOutcome {
+        return self.sendExpected(req_headers, req_body, expected, expect_reuse, timeout_ms, start_ts_override, slow_read_delay_ms, 200, false);
+    }
+
+    pub fn sendExpected(
+        self: *HttpConn,
+        req_headers: []const u8,
+        req_body: ?[]const u8,
+        expected: ExpectedBody,
+        expect_reuse: bool,
+        timeout_ms: u32,
+        start_ts_override: ?Io.Timestamp,
+        slow_read_delay_ms: u32,
+        expected_status: u16,
+        is_head: bool,
     ) RequestOutcome {
         var out: RequestOutcome = .{
             .reused = self.requests_completed > 0,
@@ -650,83 +690,83 @@ pub const HttpConn = struct {
             }
         }
 
-        // Read response status line and headers.
-        const status_line = switch (self.readLine(deadline)) {
-            .line => |l| l,
-            .timeout => {
-                out.fail_stage = .timeout;
-                out.fail_detail = "read_head_timeout";
-                return out;
-            },
-            .eof => {
-                out.fail_stage = if (expect_reuse) .reuse else .read_head;
-                out.fail_detail = "read_head_eof";
-                return out;
-            },
-            .err => |e| {
-                out.fail_stage = if (expect_reuse) .reuse else .read_head;
-                out.fail_detail = e;
-                return out;
-            },
+        // The status line may span reads. Time the first bytes, even when
+        // they belong to an interim response.
+        if (self.seek == self.end) switch (self.fillMore(deadline)) {
+            .ok => {},
+            .timeout => return out.failure(.timeout, "read_head_timeout"),
+            .eof => return out.failure(if (expect_reuse) .reuse else .read_head, "read_head_eof"),
+            .err => |e| return out.failure(if (expect_reuse) .reuse else .read_head, e),
         };
         const t_first = Io.Timestamp.now(self.io, .awake);
-        const ttfb_i = t0.durationTo(t_first).toMicroseconds();
-        out.ttfb_us = if (ttfb_i > 0) @intCast(ttfb_i) else 0;
+        out.ttfb_us = @intCast(@max(0, t0.durationTo(t_first).toMicroseconds()));
 
-        // Parse "HTTP/1.x NNN ..."
-        if (status_line.len < 12 or !std.mem.startsWith(u8, status_line, "HTTP/1.")) {
-            out.fail_stage = .read_head;
-            out.fail_detail = "invalid_status_line";
-            return out;
-        }
-        const is_http10 = status_line[7] == '0';
-        const code = std.fmt.parseInt(u16, status_line[9..12], 10) catch {
-            out.fail_stage = .read_head;
-            out.fail_detail = "invalid_status_code";
-            return out;
-        };
-        out.status_code = code;
-
+        // Interim responses have no body and do not finish the request.
         var content_length: ?usize = null;
         var chunked = false;
-        var conn_close = is_http10;
-        var conn_keepalive = false;
-
-        while (true) {
-            const hline = switch (self.readLine(deadline)) {
-                .line => |l| l,
-                .timeout => {
-                    out.fail_stage = .timeout;
-                    out.fail_detail = "read_headers_timeout";
-                    return out;
-                },
-                .eof, .err => {
-                    out.fail_stage = .read_head;
-                    out.fail_detail = "read_headers_err";
-                    return out;
-                },
+        var interim: usize = 0;
+        while (true) : (interim += 1) {
+            if (interim > 16) return out.failure(.read_head, "too_many_interim_responses");
+            const status_line = switch (self.readLine(deadline)) {
+                .line => |line| line,
+                .timeout => return out.failure(.timeout, "read_head_timeout"),
+                .eof => return out.failure(.read_head, "read_head_eof"),
+                .err => |e| return out.failure(.read_head, e),
             };
-            const trimmed = std.mem.trimEnd(u8, hline, "\r\n");
-            if (trimmed.len == 0) break;
-            if (std.mem.indexOfScalar(u8, trimmed, ':')) |colon| {
-                const name = std.mem.trim(u8, trimmed[0..colon], " \t");
-                const val = std.mem.trim(u8, trimmed[colon + 1 ..], " \t");
+            if (status_line.len < 12 or !std.mem.startsWith(u8, status_line, "HTTP/1.") or
+                (status_line[7] != '0' and status_line[7] != '1') or status_line[8] != ' ' or
+                (status_line.len > 12 and status_line[12] != ' ')) return out.failure(.read_head, "invalid_status_line");
+            const code = unsignedDecimal(u16, status_line[9..12]) orelse return out.failure(.read_head, "invalid_status_code");
+            if (code < 100 or code > 599) return out.failure(.read_head, "invalid_status_code");
+            out.status_code = code;
+            const is_http10 = status_line[7] == '0';
+
+            content_length = null;
+            chunked = false;
+            var conn_close = false;
+            var conn_keepalive = false;
+            while (true) {
+                const line = switch (self.readLine(deadline)) {
+                    .line => |l| l,
+                    .timeout => return out.failure(.timeout, "read_headers_timeout"),
+                    .eof, .err => return out.failure(.read_head, "read_headers_err"),
+                };
+                if (line.len == 0) break;
+                const colon = std.mem.indexOfScalar(u8, line, ':') orelse return out.failure(.read_head, "invalid_header");
+                const name = line[0..colon];
+                if (!validFieldName(name)) return out.failure(.read_head, "invalid_header_name");
+                const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                for (val) |c| if ((c < 32 and c != '\t') or c == 127) return out.failure(.read_head, "invalid_header_value");
                 if (std.ascii.eqlIgnoreCase(name, "content-length")) {
-                    content_length = std.fmt.parseInt(usize, val, 10) catch {
-                        out.fail_stage = .read_head;
-                        out.fail_detail = "invalid_content_length";
-                        return out;
-                    };
+                    const length = unsignedDecimal(usize, val) orelse return out.failure(.read_head, "invalid_content_length");
+                    if (content_length != null and content_length.? != length) return out.failure(.read_head, "conflicting_content_length");
+                    content_length = length;
                 } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
-                    if (containsIgnoreCase(val, "chunked")) chunked = true;
+                    if (chunked or !std.ascii.eqlIgnoreCase(val, "chunked")) return out.failure(.read_head, "unsupported_transfer_encoding");
+                    chunked = true;
                 } else if (std.ascii.eqlIgnoreCase(name, "connection")) {
-                    if (containsIgnoreCase(val, "close")) conn_close = true;
-                    if (containsIgnoreCase(val, "keep-alive")) conn_keepalive = true;
+                    var tokens = std.mem.tokenizeAny(u8, val, ", \t");
+                    while (tokens.next()) |token| {
+                        if (std.ascii.eqlIgnoreCase(token, "close")) conn_close = true;
+                        if (std.ascii.eqlIgnoreCase(token, "keep-alive")) conn_keepalive = true;
+                    }
                 }
             }
+            if (chunked and content_length != null) return out.failure(.read_head, "ambiguous_body_length");
+            if (code == 101) return out.failure(.status, "unexpected_upgrade");
+            if (code >= 200) {
+                out.server_closed = conn_close or (is_http10 and !conn_keepalive);
+                break;
+            }
         }
-        if (is_http10 and conn_keepalive) conn_close = false;
-        out.server_closed = conn_close;
+        const code = out.status_code;
+        if (is_head or code == 204 or code == 304 or (code == 205 and !chunked and content_length == null)) {
+            // Content-Length can describe the representation of a GET even
+            // though the wire message ends immediately after the headers.
+            chunked = false;
+            content_length = 0;
+        }
+        if (!chunked and content_length == null) out.server_closed = true;
 
         // Read & verify body.
         var body_mismatch = false;
@@ -772,9 +812,9 @@ pub const HttpConn = struct {
                         return out;
                     },
                 };
-                const sz_trim = std.mem.trimEnd(u8, sz_line, "\r\n");
-                const sz_part = sz_trim[0 .. std.mem.indexOfScalar(u8, sz_trim, ';') orelse sz_trim.len];
-                const chunk_len = std.fmt.parseUnsigned(usize, std.mem.trim(u8, sz_part, " \t"), 16) catch {
+                const sz_part = std.mem.trimEnd(u8, sz_line[0 .. std.mem.indexOfScalar(u8, sz_line, ';') orelse sz_line.len], " \t");
+                for (sz_part) |c| if (!std.ascii.isHex(c)) return out.failure(.body, "invalid_chunk_size");
+                const chunk_len = std.fmt.parseUnsigned(usize, sz_part, 16) catch {
                     out.fail_stage = .body;
                     out.fail_detail = "invalid_chunk_size";
                     return out;
@@ -795,7 +835,9 @@ pub const HttpConn = struct {
                                 return out;
                             },
                         };
-                        if (std.mem.trimEnd(u8, tr, "\r\n").len == 0) break;
+                        if (tr.len == 0) break;
+                        const colon = std.mem.indexOfScalar(u8, tr, ':') orelse return out.failure(.body, "invalid_trailer");
+                        if (!validFieldName(tr[0..colon])) return out.failure(.body, "invalid_trailer");
                     }
                     break;
                 }
@@ -818,7 +860,7 @@ pub const HttpConn = struct {
                     }
                     const avail = @min(rem, self.end - self.seek);
                     const slice = self.rbuf[self.seek .. self.seek + avail];
-                    if (code == 200 and !consumeChunk(expected, received, slice, &out.captured_len)) {
+                    if (code == expected_status and !consumeChunk(expected, received, slice, &out.captured_len)) {
                         body_mismatch = true;
                     }
                     self.seek += avail;
@@ -847,6 +889,9 @@ pub const HttpConn = struct {
                         }
                     }
                     const take = @min(crlf_rem, self.end - self.seek);
+                    if (!std.mem.eql(u8, self.buffered()[0..take], "\r\n"[2 - crlf_rem ..][0..take])) {
+                        return out.failure(.body, "invalid_chunk_crlf");
+                    }
                     self.seek += take;
                     crlf_rem -= take;
                 }
@@ -871,7 +916,7 @@ pub const HttpConn = struct {
                 }
                 const avail = @min(rem, self.end - self.seek);
                 const slice = self.rbuf[self.seek .. self.seek + avail];
-                if (code == 200 and !consumeChunk(expected, received, slice, &out.captured_len)) {
+                if (code == expected_status and !consumeChunk(expected, received, slice, &out.captured_len)) {
                     body_mismatch = true;
                 }
                 self.seek += avail;
@@ -881,7 +926,7 @@ pub const HttpConn = struct {
                     self.io.sleep(.fromMilliseconds(slow_read_delay_ms), .awake) catch {};
                 }
             }
-        } else if (conn_close) {
+        } else {
             // Read until EOF.
             while (true) {
                 if (self.seek == self.end) {
@@ -902,7 +947,7 @@ pub const HttpConn = struct {
                 }
                 const avail = self.end - self.seek;
                 const slice = self.rbuf[self.seek .. self.seek + avail];
-                if (code == 200 and !consumeChunk(expected, received, slice, &out.captured_len)) {
+                if (code == expected_status and !consumeChunk(expected, received, slice, &out.captured_len)) {
                     body_mismatch = true;
                 }
                 self.seek += avail;
@@ -916,9 +961,9 @@ pub const HttpConn = struct {
         out.bytes = received;
         self.last_done_ns = t1.nanoseconds;
 
-        if (code != 200) {
+        if (code != expected_status) {
             out.fail_stage = .status;
-            out.fail_detail = "non_200_status";
+            out.fail_detail = if (expected_status == 200) "non_200_status" else "unexpected_status";
             return out;
         }
         const expected_len: ?usize = switch (expected) {
@@ -926,7 +971,7 @@ pub const HttpConn = struct {
             .repeat_byte => |r| r.len,
             .any_capture, .discard_any => null,
         };
-        if (body_mismatch or (expected_len != null and received != expected_len.?)) {
+        if (body_mismatch or (expected_len != null and received != expected_len.?) or (code == 205 and received != 0)) {
             out.fail_stage = .body;
             out.fail_detail = "body_mismatch";
             return out;
@@ -1153,17 +1198,24 @@ pub fn computePairedRatioStats(
 pub const NdjsonStdout = struct {
     io: Io,
     mutex: Io.Mutex = .init,
+    failed: bool = false,
 
     pub fn emit(self: *NdjsonStdout, gpa: Allocator, record: anytype) void {
-        const json_line = std.json.Stringify.valueAlloc(gpa, record, .{}) catch return;
-        defer gpa.free(json_line);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        self.write(gpa, record) catch {
+            self.failed = true;
+        };
+    }
+
+    pub fn write(self: *NdjsonStdout, gpa: Allocator, record: anytype) !void {
+        const json_line = try std.json.Stringify.valueAlloc(gpa, record, .{});
+        defer gpa.free(json_line);
         var buf: [4096]u8 = undefined;
         var w = Io.File.stdout().writerStreaming(self.io, &buf);
-        w.interface.writeAll(json_line) catch return;
-        w.interface.writeAll("\n") catch return;
-        w.interface.flush() catch return;
+        try w.interface.writeAll(json_line);
+        try w.interface.writeAll("\n");
+        try w.interface.flush();
     }
 };
 

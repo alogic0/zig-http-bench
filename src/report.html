@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>HTTP benchmark report · zig-http-bench</title>
+<style>
+:root{--ink:#14243a;--muted:#56667c;--line:#dce3eb;--blue:#285aba;--good:#00694f;--orange:#904b07;--red:#ad263d;color:var(--ink);background:#f3f6fa;font:15px/1.52 system-ui,-apple-system,sans-serif;font-variant-numeric:tabular-nums}
+*{box-sizing:border-box}
+body,h1,h2,p,dl,dd{margin:0}
+header{background:#14243a;color:white}
+header>div,main,footer{width:min(1290px,92%);margin:auto}
+header>div,.heading,.bar,.tools{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}
+header>div{padding:17px 0;font-weight:650}
+header b{display:flex;align-items:center;gap:12px;letter-spacing:-.3px;font-size:17px}
+header span,.eyebrow,dt,thead th{letter-spacing:1px;text-transform:uppercase;font-size:11px;font-weight:700}
+header span{color:#c4d1e2}
+main{padding-top:36px}
+.eyebrow{color:var(--blue);margin-bottom:4px}
+h1{font-size:clamp(28px,4vw,42px);letter-spacing:-1.5px;line-height:1.12}
+h2,summary{font-size:20px;line-height:1.35;letter-spacing:-.4px;font-weight:670}
+p,small,dt,thead th,footer{color:var(--muted)}
+p{font-size:14px;margin-top:7px;max-width:90ch}
+small{font-size:12px;line-height:1.4;display:block;margin-top:4px}
+code,.id{font:13px/1.6 ui-monospace,Menlo,monospace}
+.id{overflow-wrap:anywhere}
+.pass{--accent:var(--good);--tint:#daf6eb}
+.regression,.failed{--accent:var(--red);--tint:#fee7e9}
+.inconclusive,.incomplete{--accent:var(--orange);--tint:#fff0d8}
+.observed,.unsupported{--accent:var(--muted);--tint:#edf1f6}
+.pill{display:inline-flex;align-items:center;gap:7px;color:var(--accent);background:var(--tint);font-weight:680;font-size:12px;padding:4px 10px;border-radius:16px;white-space:nowrap}
+.pill:before{content:"";height:7px;width:7px;border-radius:100%;background:currentColor}
+.heading .pill{font-size:15px;padding:7px 16px;border:1px solid currentColor;border-radius:22px}
+dl,section,details{border-radius:14px;border:1px solid var(--line);background:white;margin-top:22px;box-shadow:0 2px 4px #19345804}
+dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));padding:20px 0;row-gap:20px}
+dl div{padding:0 24px;border-left:1px solid var(--line)}
+dl div:first-child{border:none}
+dt{text-transform:none;letter-spacing:.3px;font-size:12px}
+dd{font-size:28px;line-height:1.4;letter-spacing:-.6px;font-weight:650;color:var(--accent,var(--ink))}
+.alert{background:var(--tint);color:var(--accent);font-size:14px;padding:12px 16px;margin-top:14px;border-left:4px solid currentColor;border-radius:4px}
+.bar,summary{padding:21px 24px}
+summary{cursor:pointer}
+.tools{gap:12px;font-size:13px}
+input[type=search]{width:180px;border:1px solid #adbbca;border-radius:7px;padding:8px 11px;color:var(--ink);font:inherit}
+input[type=checkbox]{accent-color:var(--blue);vertical-align:middle}
+label{white-space:nowrap}
+:focus-visible{outline:3px solid #3d72dc;outline-offset:1px}
+.table{overflow-x:auto;border-radius:0 0 14px 14px}
+table{border-collapse:collapse;width:100%;font-size:13px;text-align:left}
+td,th{padding:14px;vertical-align:middle;border-top:1px solid var(--line);text-align:right;white-space:nowrap}
+tr>:first-child{padding-left:24px;text-align:left}
+tr>:last-child{padding-right:24px}
+thead th{background:#f6f8fb;text-transform:none;letter-spacing:.3px;font-size:12px}
+tbody th{font-size:14px;min-width:140px;white-space:normal;overflow-wrap:anywhere;max-width:260px}
+tbody tr:hover{background:#f8fbff}
+td b{font-size:15px;font-weight:650}
+[data-review] td:last-child{white-space:normal;min-width:156px}
+[data-review] td:last-child small{font-size:12px}
+tr.order{background:#fffaf0}
+.order small.warn{font-weight:650;color:var(--orange)}
+.ratio{min-width:173px}
+.ratio b{color:var(--accent,var(--blue))}
+.ratio span{margin-left:6px;color:var(--muted);font-size:12px}
+.plot{height:14px;position:relative;margin:6px 3px 0;background:linear-gradient(var(--line),var(--line)) center/100% 2px no-repeat}
+.plot:before{content:"";position:absolute;left:50%;width:1px;top:0;bottom:0;background:#8193aa}
+.plot i,.plot em{position:absolute;background:var(--accent,var(--blue));border-radius:5px}
+.plot i{height:4px;top:5px;min-width:1px}
+.plot em{width:9px;height:9px;top:2.5px;transform:translateX(-50%);box-shadow:0 0 0 1px white}
+.meter{height:4px;background:#e9edf4;margin-top:5px;border-radius:4px;min-width:74px}
+.meter i{display:block;height:100%;background:var(--blue);border-radius:inherit}
+.meter.time i{background:#8960c1}
+.note{padding:12px 24px 17px;font-size:13px;color:var(--muted);border-top:1px solid var(--line)}
+footer{font-size:12px;padding:26px 0}
+[hidden]{display:none!important}
+@media(max-width:720px){
+header>div,main,footer{width:94%}
+header span{display:none}
+main{padding-top:24px}
+dl{grid-template-columns:repeat(2,minmax(0,1fr))}
+dl div{padding:0 14px}
+dl div:nth-child(odd){border-left:none}
+.bar,summary{padding:16px}
+.tools{width:100%;gap:8px}
+input[type=search]{width:146px}
+td,th{padding:12px 10px}
+tr>:first-child{padding-left:16px}
+tr>:last-child{padding-right:16px}
+}
+@media print{
+body,:root{background:white;font-size:12px}
+header,.tools,footer{display:none}
+main{width:100%;padding:0}
+.table{overflow:visible}
+table,tbody th,td b,.ratio span,small,thead th{font-size:9px}
+td,th,tr>:first-child,tr>:last-child{padding:5px}
+.ratio,tbody th,[data-review] td:last-child{min-width:0}
+tr{break-inside:avoid}
+.plot,.meter{print-color-adjust:exact}
+}
+</style>
+</head>
+<body>
+<header><div><b><svg viewBox="0 0 32 24" width="32" height="24" aria-hidden="true" fill="none" stroke="#5be7c0" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M2 14h6l4-10 6 16 4-10h8"/></svg>zig-http-bench</b><span>Offline report</span></div></header>
+<main>
+<!--content-->
+</main>
+<footer>Generated by zig-http-bench · All measurements and charts are embedded in this file.</footer>
+<script>
+document.querySelectorAll('.tools').forEach(function(tools) {
+  const search = tools.querySelector('[type=search]');
+  const review = tools.querySelector('[type=checkbox]');
+  const rows = tools.closest('section').querySelectorAll('tbody tr');
+  const count = tools.querySelector('output');
+  function update() {
+    const query = search.value.trim().toLowerCase();
+    let shown = 0;
+    rows.forEach(function(row) {
+      row.hidden = (review.checked && row.dataset.review !== 'yes') || !row.textContent.toLowerCase().includes(query);
+      if (!row.hidden) shown++;
+    });
+    count.textContent = shown + ' of ' + rows.length;
+  }
+  tools.addEventListener('input', update);
+  tools.hidden = false;
+  update();
+});
+</script>
+</body>
+</html>

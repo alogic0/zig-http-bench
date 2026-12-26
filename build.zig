@@ -36,5 +36,29 @@ pub fn build(b: *std.Build) void {
     tests.root_module.addOptions("bins", bins);
     const run_tests = b.addRunArtifact(tests);
     run_tests.has_side_effects = true;
-    b.step("test", "Run unit tests and local CLI integration tests").dependOn(&run_tests.step);
+    const test_step = b.step("test", "Run unit tests, local CLI integration tests and version checks");
+    test_step.dependOn(&run_tests.step);
+
+    if (b.lazyDependency("package_version", .{
+        .target = b.graph.host,
+        .optimize = chosen orelse .debug,
+    })) |package_version| {
+        const updater = package_version.artifact("zig-package-version");
+        const run_version = b.addRunArtifact(updater);
+        run_version.setCwd(b.path("."));
+        run_version.addPassthruArgs();
+        b.step("version", "Read or set the package version").dependOn(&run_version.step);
+
+        const check_version = b.addRunArtifact(updater);
+        check_version.setCwd(b.path("."));
+        check_version.addArg("get");
+        check_version.expectStdOutEqual(@import("src/version.zig").version ++ "\n");
+        check_version.has_side_effects = true;
+
+        const version_tests = b.addTest(.{ .root_module = package_version.module("package_version") });
+        const test_version = b.step("test-package-version", "Check release fields and run the version helper tests");
+        test_version.dependOn(&check_version.step);
+        test_version.dependOn(&b.addRunArtifact(version_tests).step);
+        test_step.dependOn(test_version);
+    }
 }

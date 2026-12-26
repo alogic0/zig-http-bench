@@ -1,0 +1,10 @@
+.{
+    .{
+        .path = "build.zig.zon",
+        .patterns = .{.{ .prefix = "    .version = \"", .suffix = "\"," }},
+    },
+    .{
+        .path = "src/version.zig",
+        .patterns = .{.{ .prefix = "pub const version = \"", .suffix = "\";" }},
+    },
+}

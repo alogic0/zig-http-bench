@@ -58,6 +58,9 @@ test "CLI exercises real sockets, request pacing, reports, failure exits and pri
     defer storage.deinit();
     const a = storage.allocator();
     const cli = try Io.Dir.cwd().realPathFileAlloc(t.io, @import("bins").cli, a);
+    const version = @import("version.zig").version;
+    const shown = try invoke(a, tmp.dir, &.{ cli, "--version" }, 0);
+    try t.expectEqualStrings("zig-http-bench " ++ version ++ "\n", shown);
     var server = try (Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(t.io, .{});
     defer server.deinit(t.io);
     var future = try t.io.concurrent(serve, .{&server});
@@ -67,6 +70,7 @@ test "CLI exercises real sockets, request pacing, reports, failure exits and pri
     var lines = std.mem.tokenizeScalar(u8, result, '\n');
     for (0..4) |_| {
         const phase = try std.json.parseFromSliceLeaky(@import("runner.zig").Phase, a, lines.next() orelse return error.NoPhase, .{});
+        try t.expectEqualStrings(version, phase.revision);
         try t.expectEqual(5, phase.attempts);
         try t.expectEqual(5, phase.successes);
         try t.expectEqual(4, phase.reused_requests);
@@ -74,6 +78,7 @@ test "CLI exercises real sockets, request pacing, reports, failure exits and pri
         try t.expect(phase.cpu_us_per_req == null and phase.threads == null);
     }
     const summary = try std.json.parseFromSliceLeaky(@import("runner.zig").Summary, a, lines.next() orelse return error.NoSummary, .{});
+    try t.expectEqualStrings(version, summary.revision);
     try t.expectEqual(2, summary.valid_pairs);
     try t.expect(lines.next() == null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "results.ndjson", .data = result });

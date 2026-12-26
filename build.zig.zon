@@ -2,6 +2,13 @@
     .name = .zig_http_bench,
     .version = "0.1.0",
     .minimum_zig_version = "0.17.1",
-    .paths = .{ "src", "build.zig", "build.zig.zon", "README.md", "examples", ".zigversion" },
+    .paths = .{ "src", "build.zig", "build.zig.zon", "versions.zon", "README.md", "examples", ".zigversion" },
     .fingerprint = 0x21265bccae73f3b6,
+    .dependencies = .{
+        .package_version = .{
+            .url = "git+https://github.com/alogic0/zig-package-version.git#c9fac4a533e1ff731c26c03bab97ff80d795b2d5",
+            .hash = "package_version-0.1.0-18r-wdPkAADvN5KiJwmfxcgQ7n6zNqtpfx657qC-GlEX",
+            .lazy = true,
+        },
+    },
 }

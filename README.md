@@ -11,6 +11,7 @@ fixture drivers came from `zig-http-server` at `fe3f1f6`.
 zig build
 zig build test
 zig build test -Doptimize=safe
+zig-out/bin/zig-http-bench --version
 zig-out/bin/zig-http-bench --help
 ```
 
@@ -199,3 +200,15 @@ The soak requires the fixture's metrics and upgrade endpoints.
 jqz --ndjson 'where(.record_type=="phase" and .phase=="measure") | [.workload,.build,.successes,.rps,.latency_us.p99,.ok]' live.ndjson
 jqz --ndjson 'where(.record_type=="summary") | [.workload,.valid_pairs,.rps.ratio_median,.order_sensitive]' live.ndjson
 ```
+
+## Package version
+
+Run `zig build version -- get` to print the current version. To prepare a
+release, run `zig build version -- set MAJOR.MINOR.PATCH` in the checkout.
+The pinned `zig-package-version` tool updates `build.zig.zon` and
+`src/version.zig` together using the markers in `versions.zon`. Rebuild
+to update `--version` and the `revision` field in `run` results.
+
+`zig build test` includes `zig build test-package-version`, which fails
+if the versions disagree. The helper is a lazy development dependency
+and is skipped when the server fixtures import the driver sources.

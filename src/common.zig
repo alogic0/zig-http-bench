@@ -309,6 +309,7 @@ pub fn detectGitRevision(io: Io, gpa: Allocator) []u8 {
 
 pub const ManagedServer = struct {
     child: std.process.Child,
+    started: Io.Timestamp,
     pid: std.posix.pid_t,
     port: u16,
     initial_stat: ProcStat,
@@ -340,43 +341,56 @@ pub const ManagedServer = struct {
         return spawnPlaced(io, gpa, argv, expected_port, wait_stable_threads, null);
     }
 
-    pub fn spawnPlaced(io: Io, gpa: Allocator, argv: []const []const u8, expected_port: ?u16, wait_stable_threads: bool, placement: ?*const @import("host.zig").Placement) !ManagedServer {
+    // One absolute timeout covers an absent or fragmented READY line.
+    fn readyPort(io: Io, file: Io.File, timeout: Io.Timeout) !u16 {
+        var buf: [256]u8 = undefined;
+        var used: usize = 0;
+        while (used < buf.len) {
+            var storage: [1]Io.Operation.Storage = undefined;
+            var batch: Io.Batch = .init(&storage);
+            defer batch.cancel(io);
+            const data = [_][]u8{buf[used..]};
+            batch.addAt(0, .{ .file_read_streaming = .{ .file = file, .data = &data } });
+            try batch.awaitConcurrent(io, timeout);
+            const item = batch.next() orelse return error.Timeout;
+            const n = item.result.file_read_streaming catch return error.ServerDidNotReportPort;
+            used += n;
+            const end = std.mem.indexOfScalar(u8, buf[0..used], '\n') orelse continue;
+            const line = std.mem.trim(u8, buf[0..end], " \r\t");
+            if (!std.mem.startsWith(u8, line, "READY ")) break;
+            const port = unsignedDecimal(u16, std.mem.trim(u8, line[6..], " \t")) orelse break;
+            if (port > 0) return port;
+            break;
+        }
+        return error.ServerDidNotReportPort;
+    }
+
+    /// READY only communicates the port. Startup measurements must verify
+    /// the listener with their first actual request before assuming readiness.
+    pub fn spawnReady(io: Io, argv: []const []const u8, expected_port: ?u16, placement: ?*const @import("host.zig").Placement) !ManagedServer {
         const opts = std.process.SpawnOptions{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .pipe };
+        const started = Io.Timestamp.now(io, .awake);
         var child = if (placement) |p| try p.spawn(io, opts) else try std.process.spawn(io, opts);
         errdefer child.kill(io);
-
         const pid = child.id orelse return error.MissingChildPid;
-        var port: u16 = expected_port orelse 0;
+        const port = try readyPort(io, child.stderr.?, makeDeadline(io, 5000));
+        if (expected_port != null and port != expected_port.?) return error.UnexpectedServerPort;
+        return .{
+            .child = child,
+            .started = started,
+            .pid = pid,
+            .port = port,
+            .initial_stat = .{},
+            .stderr_file = child.stderr,
+        };
+    }
 
-        // Read first READY line from stderr pipe (fixture prints "READY <port>\n").
-        if (child.stderr) |stderr_f| {
-            var line_buf: [256]u8 = undefined;
-            var line_len: usize = 0;
-            var rbuf: [256]u8 = undefined;
-            var r = stderr_f.readerStreaming(io, &rbuf);
-            while (line_len < line_buf.len) {
-                var byte: [1]u8 = undefined;
-                const n = r.interface.readSliceShort(&byte) catch break;
-                if (n == 0) break;
-                if (byte[0] == '\n') break;
-                line_buf[line_len] = byte[0];
-                line_len += 1;
-            }
-            const line = std.mem.trim(u8, line_buf[0..line_len], " \r\t");
-            if (std.mem.startsWith(u8, line, "READY ")) {
-                if (std.fmt.parseInt(u16, std.mem.trim(u8, line[6..], " \r\t"), 10)) |p| {
-                    port = p;
-                } else |_| {}
-            }
-        }
-
-        if (port == 0) return error.ServerDidNotReportPort;
-
-        // Spawn background drainer so child stderr pipe never blocks.
-        var drain_thread: ?std.Thread = null;
-        if (child.stderr) |stderr_f| {
-            drain_thread = std.Thread.spawn(.{}, drainStderr, .{DrainCtx{ .io = io, .file = stderr_f }}) catch null;
-        }
+    pub fn spawnPlaced(io: Io, gpa: Allocator, argv: []const []const u8, expected_port: ?u16, wait_stable_threads: bool, placement: ?*const @import("host.zig").Placement) !ManagedServer {
+        var server = try spawnReady(io, argv, expected_port, placement);
+        errdefer server.stop(io);
+        const pid = server.pid;
+        const port = server.port;
+        server.drain_thread = try std.Thread.spawn(.{}, drainStderr, .{DrainCtx{ .io = io, .file = server.stderr_file.? }});
 
         // Wait for kernel TCP_LISTEN state on 127.0.0.1:port WITHOUT connecting a probe socket.
         const start = Io.Timestamp.now(io, .awake);
@@ -413,15 +427,8 @@ pub const ManagedServer = struct {
             try io.sleep(.fromMilliseconds(20), .awake);
         }
 
-        const initial = readProcStat(io, gpa, pid);
-        return .{
-            .child = child,
-            .pid = pid,
-            .port = port,
-            .initial_stat = initial,
-            .drain_thread = drain_thread,
-            .stderr_file = child.stderr,
-        };
+        server.initial_stat = readProcStat(io, gpa, pid);
+        return server;
     }
 
     pub fn stop(self: *ManagedServer, io: Io) void {
@@ -1224,4 +1231,24 @@ pub fn logStderr(io: Io, comptime fmt: []const u8, args: anytype) void {
     var w = Io.File.stderr().writerStreaming(io, &buf);
     w.interface.print(fmt, args) catch return;
     w.interface.flush() catch return;
+}
+
+test "a partial READY line is bounded by the original deadline" {
+    const t = std.testing;
+    var fds: [2]linux.fd_t = undefined;
+    try t.expectEqual(0, linux.pipe2(&fds, .{ .CLOEXEC = true }));
+    defer for (fds) |fd| {
+        _ = linux.close(fd);
+    };
+    const reader = Io.File{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    for ([_][]const u8{ "READY 1234\n", "READY 0\n", "READY 65536\n", "READY 123" }, 0..) |line, i| {
+        try t.expectEqual(line.len, linux.write(fds[1], line.ptr, line.len));
+        const announced = ManagedServer.readyPort(t.io, reader, makeDeadline(t.io, 25));
+        switch (i) {
+            0 => try t.expectEqual(1234, try announced),
+            1, 2 => try t.expectError(error.ServerDidNotReportPort, announced),
+            3 => try t.expectError(error.Timeout, announced),
+            else => unreachable,
+        }
+    }
 }

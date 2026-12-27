@@ -158,3 +158,20 @@ test "CLI exercises real sockets, request pacing, reports, failure exits and pri
     _ = try invoke(a, tmp.dir, &.{ cli, "check", "failed.ndjson" }, 1);
     _ = try invoke(a, tmp.dir, &.{ cli, "run", "--url", url, "--clients", "0" }, 2);
 }
+
+test "startup validates sample bounds and preserves both phases on spawn failure" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const cli = try Io.Dir.cwd().realPathFileAlloc(t.io, @import("bins").cli, a);
+    for ([_][]const u8{ "0", "100", "4097", "invalid" }) |n|
+        _ = try invoke(a, tmp.dir, &.{ cli, "bench", "--suite", "startup", "--startup-samples", n }, 2);
+    _ = try invoke(a, tmp.dir, &.{ cli, "bench", "--suite", "core", "--startup-samples", "128" }, 2);
+    const rows = try invoke(a, tmp.dir, &.{ cli, "bench", "--candidate-bin", "./missing", "--quick", "--suite", "startup" }, 1);
+    try t.expectEqual(2, std.mem.count(u8, rows, "\"record_type\":\"phase\""));
+    try t.expectEqual(2, std.mem.count(u8, rows, "\"ok\":false"));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "startup.ndjson", .data = rows });
+    _ = try invoke(a, tmp.dir, &.{ cli, "check", "startup.ndjson" }, 1);
+}

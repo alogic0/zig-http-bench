@@ -54,7 +54,9 @@ fn commandHelp(cmd: Text) !Text {
     if (eq(cmd, "bench")) return
     \\zig-http-bench bench --candidate-bin FIXTURE [options]
     \\  --baseline-bin FIXTURE  --httpz-bin FIXTURE  --revision LABEL
-    \\  --suite core,idle,sweep,mixed,offered,edge,streaming,uploads,downloads
+    \\  --suite core,idle,sweep,mixed,offered,edge,startup,streaming,uploads,downloads
+    \\  --startup-samples N     Independent starts per build/pair, 101 to 4096 (default 128)
+    \\                          Enabled by startup and edge, 101 starts with --quick
     \\  --sweep-max 128|256|512  --client-cpus LIST  --server-cpus LIST
     \\  --matched-downloads Compare fixed, streamed, file and slow downloads (web mode)
     \\                      Automatic with --suite downloads, optional with streaming

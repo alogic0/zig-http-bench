@@ -6,6 +6,7 @@ const common = @import("common.zig");
 const order = @import("order.zig");
 const host = @import("host.zig");
 const download = @import("download.zig");
+const startup = @import("startup.zig");
 const upload = @import("upload.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -29,6 +30,7 @@ const SuiteFlags = struct {
     mixed: bool = false,
     offered: bool = false,
     edge: bool = false,
+    startup: bool = false,
     streaming: bool = false,
     uploads: bool = false,
     downloads: bool = false,
@@ -72,6 +74,8 @@ const SuiteFlags = struct {
                 flags.offered = true;
             } else if (std.mem.eql(u8, tok, "edge")) {
                 flags.edge = true;
+            } else if (std.mem.eql(u8, tok, "startup")) {
+                flags.startup = true;
             } else if (std.mem.eql(u8, tok, "streaming")) {
                 flags.streaming = true;
             } else if (std.mem.eql(u8, tok, "downloads")) {
@@ -106,6 +110,7 @@ const Config = struct {
     client_cpus: ?[]const u8 = null,
     server_cpus: ?[]const u8 = null,
     sweep_max: usize = 128,
+    startup_samples: ?usize = null,
     upload_duration_ms: ?u64 = null,
     revision: ?[]const u8 = null,
     seed: u64 = 0x2026_1226,
@@ -141,6 +146,7 @@ const BuildTarget = struct {
     streaming: bool = false,
     stream_window: usize = 0,
     corruption_rejected: ?bool = null,
+    startup: bool = false,
 };
 
 const PhaseRecord = struct {
@@ -157,6 +163,7 @@ const PhaseRecord = struct {
     streaming: bool = false,
     upload: ?upload.Metadata = null,
     download: ?download.Metadata = null,
+    startup: ?startup.Metadata = null,
     client_cpus: ?[]const u8 = null,
     server_cpus: ?[]const u8 = null,
     time_wait_limit: ?usize = null,
@@ -221,6 +228,12 @@ const SummaryRecord = struct {
     cpu_us_per_gib: ?common.RatioStats,
     p99_us: common.RatioStats,
     ttfb_p99_us: ?common.RatioStats,
+    startup: ?struct {
+        launch_to_connect_p50_us: common.RatioStats,
+        launch_to_connect_p99_us: common.RatioStats,
+        launch_to_response_p50_us: common.RatioStats,
+        launch_to_response_p99_us: common.RatioStats,
+    } = null,
     rss_kib: common.RatioStats,
     threads: common.RatioStats,
     inconclusive: bool,
@@ -237,6 +250,10 @@ const StoredSample = struct {
     rps: f64,
     cpu_us_per_req: f64,
     p99_us: f64,
+    launch_to_connect_p50_us: f64,
+    launch_to_connect_p99_us: f64,
+    launch_to_response_p50_us: f64,
+    launch_to_response_p99_us: f64,
     rss_kib: f64,
     peak_rss_kib: f64,
     threads: f64,
@@ -326,6 +343,10 @@ const Driver = struct {
                 .rps = rec.rps,
                 .cpu_us_per_req = rec.cpu_us_per_req,
                 .p99_us = @floatFromInt(rec.latency_us.p99),
+                .launch_to_connect_p50_us = if (rec.startup) |m| @floatFromInt(m.launch_to_connect_us.p50) else 0,
+                .launch_to_connect_p99_us = if (rec.startup) |m| @floatFromInt(m.launch_to_connect_us.p99) else 0,
+                .launch_to_response_p50_us = if (rec.startup) |m| @floatFromInt(m.launch_to_response_us.p50) else 0,
+                .launch_to_response_p99_us = if (rec.startup) |m| @floatFromInt(m.launch_to_response_us.p99) else 0,
                 .rss_kib = @floatFromInt(rec.rss_kib),
                 .peak_rss_kib = @floatFromInt(rec.peak_rss_kib),
                 .threads = @floatFromInt(rec.threads),
@@ -398,7 +419,7 @@ const Driver = struct {
         var hot_buf: [16]u8 = undefined;
         var win_buf: [16]u8 = undefined;
 
-        const chosen_port: u16 = if (target.is_httpz) try common.pickFreePort(self.io) else 0;
+        const chosen_port: u16 = if (target.is_httpz or target.startup) try common.pickFreePort(self.io) else 0;
         const port_str = std.fmt.bufPrint(&port_buf, "{d}", .{chosen_port}) catch unreachable;
         const idle_str = std.fmt.bufPrint(&idle_buf, "{d}", .{idle_ms}) catch unreachable;
 
@@ -417,7 +438,6 @@ const Driver = struct {
             try argv.append(self.gpa, req_str);
             try argv.append(self.gpa, "--max-conn");
             try argv.append(self.gpa, "8192");
-            return common.ManagedServer.spawnPlaced(self.io, self.gpa, argv.items, chosen_port, true, &self.placement);
         } else {
             const mc_str = std.fmt.bufPrint(&mc_buf, "{d}", .{max_conn}) catch unreachable;
             const hdr_str = std.fmt.bufPrint(&hdr_buf, "{d}", .{header_ms}) catch unreachable;
@@ -453,8 +473,10 @@ const Driver = struct {
                 try argv.append(self.gpa, "--metrics");
                 try argv.append(self.gpa, "1");
             }
-            return common.ManagedServer.spawnPlaced(self.io, self.gpa, argv.items, null, false, &self.placement);
         }
+        if (target.startup) return common.ManagedServer.spawnReady(self.io, argv.items, chosen_port, &self.placement);
+        const expected_port = if (target.is_httpz) chosen_port else null;
+        return common.ManagedServer.spawnPlaced(self.io, self.gpa, argv.items, expected_port, target.is_httpz, &self.placement);
     }
 };
 
@@ -1215,28 +1237,87 @@ fn runOfferedSuiteForTarget(driver: *Driver, target: BuildTarget, pair_id: usize
     }
 }
 
+fn runStartup(driver: *Driver, target: BuildTarget, pair_id: usize) void {
+    const samples = driver.cfg.startup_samples orelse if (driver.cfg.quick) @as(usize, startup.min_samples) else 128;
+    var trial: startup.Trial = .{};
+    defer trial.deinit(driver.gpa);
+    var cold = target;
+    cold.startup = true;
+    var failure: ?anyerror = null;
+    for (0..samples) |_| {
+        trial.stage = .connect;
+        var server = driver.spawnBuild(cold, 2000, driver.cfg.max_conn, 5000, 5000, 10000) catch |err| {
+            failure = err;
+            break;
+        };
+        defer server.stop(driver.io);
+        trial.sample(driver.io, driver.gpa, &server, req_healthz_close) catch |err| {
+            failure = err;
+            break;
+        };
+    }
+
+    const meta = trial.metadata(samples);
+    if (failure) |err| {
+        if (err == error.Timeout) trial.stage = .timeout;
+        common.logStderr(driver.io, "[error] {s} startup pair {d} after {d} starts: {s} ({s})\n", .{
+            target.name, pair_id, trial.measurements[1].latency.count, @errorName(err), @tagName(trial.stage),
+        });
+    }
+    const tw = order.timeWait(driver.io) catch null;
+    for (&trial.measurements, [_][]const u8{ startup.first, startup.followup }) |*s, workload| {
+        const elapsed_ms = @as(f64, @floatFromInt(s.elapsed_ns)) / 1_000_000.0;
+        const lat = s.latency.summarize();
+        const ttfb = s.ttfb.summarize();
+        var rec = PhaseRecord{
+            .revision = driver.revision,
+            .build = target.name,
+            .mode = target.mode,
+            .scheduler = target.scheduler,
+            .workload = workload,
+            .phase = "measure",
+            .seed = driver.cfg.seed,
+            .paired_run_id = pair_id,
+            .clients = 1,
+            .idle_peers = 0,
+            .startup = meta,
+            .scheduled_requests = samples,
+            .elapsed_ms = elapsed_ms,
+            .successes = lat.count,
+            .errors_by_stage = .{},
+            .bytes = lat.count * startup.body.len,
+            .rps = if (elapsed_ms > 0) @as(f64, @floatFromInt(lat.count)) * 1000 / elapsed_ms else 0,
+            .latency_us = lat,
+            .ttfb_p50_us = ttfb.p50,
+            .ttfb_p99_us = ttfb.p99,
+            // Process snapshots between launch and the first two requests
+            // would warm the process. Resource metrics are unavailable.
+            .server_cpu_us = 0,
+            .cpu_us_per_req = 0,
+            .client_cpu_us = 0,
+            .rss_kib = 0,
+            .peak_rss_kib = 0,
+            .threads = 0,
+            .fds = 0,
+            .initial_fds = 0,
+            .reuse_verified = false,
+            .time_wait = tw,
+        };
+        rec.ok = failure == null and meta.valid(rec);
+        if (failure != null) {
+            inline for (@typeInfo(common.FailStage).@"enum".field_names) |name| {
+                if (trial.stage == @field(common.FailStage, name)) @field(rec.errors_by_stage, name) = 1;
+            }
+        }
+        driver.emitPhase(target, rec);
+    }
+}
+
 fn runEdgeSuiteForTarget(driver: *Driver, target: BuildTarget, pair_id: usize) void {
     const io = driver.io;
     const gpa = driver.gpa;
 
-    // 1. Cold start on a fresh server
-    {
-        var srv = driver.spawnBuild(target, 2000, driver.cfg.max_conn, 5000, 5000, 10000) catch |err| {
-            emitSpawnFailure(driver, target, "edge_cold_start", "measure", pair_id, err);
-            return;
-        };
-        defer srv.stop(io);
-
-        const cold_spec = WorkloadSpec{
-            .name = "edge_cold_start",
-            .req_headers = req_healthz_close,
-            .expected = .{ .exact = "{\"status\":\"ok\"}" },
-            .keep_alive = false,
-        };
-        driver.emitPhase(target, runWorkloadPhase(driver, target, &srv, cold_spec, "measure", pair_id, 1, 0, null, 16, 0));
-    }
-
-    // 2..6 share a fresh server for sustained reuse, forced close, slow upload, slow reader, recovery.
+    // These workloads share a fresh server for sustained reuse, forced close, slow upload, slow reader, recovery.
     var srv = driver.spawnBuild(target, 3000, driver.cfg.max_conn, 5000, 5000, 10000) catch |err| {
         emitSpawnFailure(driver, target, "edge_sustained_reuse", "measure", pair_id, err);
         return;
@@ -1719,7 +1800,7 @@ fn emitSummariesAndTables(driver: *Driver, suites: SuiteFlags, base_name: []cons
             if (sample.host_limited and std.mem.eql(u8, sample.workload, k.workload) and std.mem.eql(u8, sample.phase, k.phase) and
                 (std.mem.eql(u8, sample.build, base_name) or std.mem.eql(u8, sample.build, "candidate"))) break true;
         } else false;
-        const any_inc = limited or effect.sensitive or rps_s.pairs < driver.cfg.pairs or rps_s.inconclusive or cpu_s.inconclusive or p99_s.inconclusive;
+        const any_inc = limited or effect.sensitive or rps_s.pairs < driver.cfg.pairs or rps_s.inconclusive or (!std.mem.startsWith(u8, k.workload, "startup_") and cpu_s.inconclusive) or p99_s.inconclusive;
         const notes: []const u8 = if (c_fails > 0)
             "candidate_failures"
         else if (b_fails > 0)
@@ -1759,6 +1840,12 @@ fn emitSummariesAndTables(driver: *Driver, suites: SuiteFlags, base_name: []cons
             .cpu_us_per_gib = cpu_gib_s,
             .p99_us = p99_s,
             .ttfb_p99_us = ttfb_s,
+            .startup = if (std.mem.eql(u8, k.workload, startup.first)) .{
+                .launch_to_connect_p50_us = collectPairedMetric(driver, base_name, "candidate", k.workload, k.phase, "launch_to_connect_p50_us", 1.0, idx * 17 + 7, &b_fails, &c_fails, &pairs_total),
+                .launch_to_connect_p99_us = collectPairedMetric(driver, base_name, "candidate", k.workload, k.phase, "launch_to_connect_p99_us", 1.0, idx * 17 + 8, &b_fails, &c_fails, &pairs_total),
+                .launch_to_response_p50_us = collectPairedMetric(driver, base_name, "candidate", k.workload, k.phase, "launch_to_response_p50_us", 1.0, idx * 17 + 9, &b_fails, &c_fails, &pairs_total),
+                .launch_to_response_p99_us = collectPairedMetric(driver, base_name, "candidate", k.workload, k.phase, "launch_to_response_p99_us", 1.0, idx * 17 + 10, &b_fails, &c_fails, &pairs_total),
+            } else null,
             .rss_kib = rss_s,
             .threads = thr_s,
             .inconclusive = any_inc,
@@ -1979,7 +2066,7 @@ fn emitSummariesAndTables(driver: *Driver, suites: SuiteFlags, base_name: []cons
     }
 
     // Compact summary of any additional suites run (mixed, sweep, offered, edge).
-    if (suites.mixed or suites.sweep or suites.offered or suites.edge) {
+    if (suites.mixed or suites.sweep or suites.offered or suites.edge or suites.startup) {
         common.logStderr(io, "\n### Additional suites summary\n\n", .{});
         common.logStderr(io, "| Workload | Phase | {s} RPS -> cand | {s} CPU us/req -> cand | {s} p99 us -> cand | cand RSS KiB | Status |\n", .{ base_name, base_name, base_name });
         common.logStderr(io, "| --- | --- | ---: | ---: | ---: | ---: | --- |\n", .{});
@@ -1998,6 +2085,12 @@ fn emitSummariesAndTables(driver: *Driver, suites: SuiteFlags, base_name: []cons
             const p99_s = collectPairedMetric(driver, base_name, "candidate", k.workload, k.phase, "p99_us", 1.05, 600 + i, &bf, &cf, &pt);
             const rss_s = collectPairedMetric(driver, base_name, "candidate", k.workload, k.phase, "rss_kib", 1.0, 700 + i, &bf, &cf, &pt);
             const status: []const u8 = if (cf > 0) "CAND_FAIL" else if (bf > 0) "BASE_FAIL" else k.status;
+            if (std.mem.startsWith(u8, k.workload, "startup_")) {
+                common.logStderr(io, "| {s} | {s} | {d:.1} -> {d:.1} | N/A | {d:.0} -> {d:.0} | N/A | {s} |\n", .{
+                    k.workload, k.phase, rps_s.baseline_median, rps_s.candidate_median, p99_s.baseline_median, p99_s.candidate_median, status,
+                });
+                continue;
+            }
             common.logStderr(io, "| {s} | {s} | {d:.1} -> {d:.1} | {d:.2} -> {d:.2} | {d:.0} -> {d:.0} | {d:.0} | {s} |\n", .{
                 k.workload, k.phase, rps_s.baseline_median, rps_s.candidate_median, cpu_s.baseline_median, cpu_s.candidate_median, p99_s.baseline_median, p99_s.candidate_median, rss_s.candidate_median, status,
             });
@@ -2057,6 +2150,9 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
             cfg.client_cpus = try nextArg(&args, arg);
         } else if (std.mem.eql(u8, arg, "--server-cpus")) {
             cfg.server_cpus = try nextArg(&args, arg);
+        } else if (std.mem.eql(u8, arg, "--startup-samples")) {
+            cfg.startup_samples = std.fmt.parseUnsigned(usize, try nextArg(&args, arg), 10) catch return error.InvalidArgument;
+            if (cfg.startup_samples.? < startup.min_samples or cfg.startup_samples.? > startup.max_samples) return error.InvalidArgument;
         } else if (std.mem.eql(u8, arg, "--sweep-max")) {
             cfg.sweep_max = try std.fmt.parseInt(usize, try nextArg(&args, arg), 10);
             if (cfg.sweep_max != 128 and cfg.sweep_max != 256 and cfg.sweep_max != 512) return error.InvalidArgument;
@@ -2134,8 +2230,9 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
 
     if (cfg.pairs == 0 or cfg.pairs > 1000 or cfg.offered_clients == 0 or cfg.offered_clients > 1024 or
         cfg.duration_ms > 86_400_000 or cfg.stream_duration_ms > 86_400_000 or
-        !(suites.core or suites.idle or suites.sweep or suites.mixed or suites.offered or suites.edge or suites.streaming or suites.uploads or suites.downloads))
+        !(suites.core or suites.idle or suites.sweep or suites.mixed or suites.offered or suites.edge or suites.startup or suites.streaming or suites.uploads or suites.downloads))
         return error.InvalidArgument;
+    if (cfg.startup_samples != null and !suites.startup and !suites.edge) return error.InvalidArgument;
     if (suites.downloads) {
         cfg.matched_downloads = true;
         if (cfg.duration_set and cfg.stream_duration_ms == 0) cfg.stream_duration_ms = cfg.duration_ms;
@@ -2247,6 +2344,7 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
             if (suites.sweep) runSweepSuiteForTarget(&driver, target, pair_id);
             if (suites.mixed) runMixedSuiteForTarget(&driver, target, pair_id);
             if (suites.offered) runOfferedSuiteForTarget(&driver, target, pair_id);
+            if (suites.startup or suites.edge) runStartup(&driver, target, pair_id);
             if (suites.edge) runEdgeSuiteForTarget(&driver, target, pair_id);
             if (suites.streaming or suites.downloads) runStreamingDownloads(&driver, target, pair_id);
             if (suites.streaming or suites.uploads) runUploads(&driver, target, pair_id);
@@ -2271,4 +2369,24 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
     common.logStderr(io, "[PASS] candidate completed with 0 unexpected errors (baseline errors retained: {d})\n", .{
         driver.baseline_errors,
     });
+}
+
+test "startup uses two independent checked requests per process" {
+    const t = std.testing;
+    var trial: startup.Trial = .{};
+    defer trial.deinit(t.allocator);
+    const argv = &.{ @import("test_bins").fixture, "--port", "0" };
+    var server = try common.ManagedServer.spawnReady(t.io, argv, null, null);
+    defer server.stop(t.io);
+    try trial.sample(t.io, t.allocator, &server, req_healthz_close);
+    for (trial.measurements) |s| {
+        try t.expectEqual(1, s.latency.count);
+        try t.expectEqual(1, s.ttfb.count);
+    }
+    const meta = trial.metadata(1);
+    try t.expect(meta.launch_to_response_us.p50 >= meta.launch_to_connect_us.p50);
+    const missing = "GET /missing HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    try t.expectError(error.InvalidStartupResponse, trial.sample(t.io, t.allocator, &server, missing));
+    try t.expectEqual(common.FailStage.status, trial.stage);
+    try t.expectEqual(1, trial.measurements[0].latency.count);
 }

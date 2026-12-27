@@ -72,7 +72,14 @@ test "rate sweeps validate options and report scheduled arrivals even on spawn f
     _ = try invoke(a, tmp.dir, &.{ cli, "bench", "--suite", "json", "--rates", "10" }, 2);
     for ([_][]const u8{ "", "0", "5,,10", "1,1", "5,", "-3", "1000000001", "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17" }) |list|
         _ = try invoke(a, tmp.dir, &(args ++ .{ "--rates", list }), 2);
-    const failed = try invoke(a, tmp.dir, &(args ++ .{ "--capacity-rps", "100", "--offered-clients", "12" }), 1);
+    const result = try std.process.run(a, t.io, .{
+        .cwd = .{ .dir = tmp.dir },
+        .argv = &(args ++ .{ "--capacity-rps", "100", "--offered-clients", "12" }),
+        .timeout = common.makeDeadline(t.io, 10000),
+    });
+    try t.expect(result.term == .exited and result.term.exited == 1);
+    try t.expect(std.mem.indexOf(u8, result.stderr, "RateSweepFailed") != null);
+    const failed = result.stdout;
     var lines = std.mem.tokenizeScalar(u8, failed, '\n');
     for ([_]u64{ 25, 50, 75, 90, 100, 110 }) |rps| {
         const row = try std.json.parseFromSliceLeaky(struct {

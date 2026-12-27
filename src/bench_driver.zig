@@ -324,6 +324,7 @@ const Driver = struct {
     baseline_errors: u64 = 0,
     matched_upload_failed: bool = false,
     app_failed: bool = false,
+    rate_failed: bool = false,
     matched_download_failed: bool = false,
 
     fn deinit(self: *Driver) void {
@@ -409,6 +410,7 @@ const Driver = struct {
             };
         }
         if (!rec.ok) {
+            if (rec.rate_sweep != null) self.rate_failed = true;
             if (std.mem.eql(u8, rec.build, "candidate")) {
                 self.candidate_unexpected_errors += @max(@as(u64, 1), rec.errors_by_stage.total());
             } else {
@@ -2703,6 +2705,7 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
     if (driver.matched_download_failed) return error.MatchedDownloadFailed;
     if (driver.matched_upload_failed) return error.MatchedUploadFailed;
     if (driver.app_failed) return error.AppBenchmarkFailed;
+    if (driver.rate_failed) return error.RateSweepFailed;
     if (driver.candidate_unexpected_errors > 0) {
         common.logStderr(io, "[FAIL] candidate recorded {d} unexpected errors (baseline errors retained: {d})\n", .{
             driver.candidate_unexpected_errors, driver.baseline_errors,

@@ -344,6 +344,8 @@ Do not add the p99 values. They can come from different requests.
 starts, including failed attempts. `missed_arrivals` counts the difference.
 Any missed arrival or failed request fails the phase. A sweep continues
 through all rates and retains partial results even if a high rate fails.
+Both `bench` and `check` exit unsuccessfully if any target fails a rate,
+including a reference build when the candidate completes its full load.
 Each `rate_sweep` records the planned number of rates, targets and pairs so
 `check` can detect a missing final rate even in a single-build run.
 The `check` and `report` commands flag the first rate where the median

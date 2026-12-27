@@ -172,6 +172,10 @@ const BuildTarget = struct {
     stream_window: usize = 0,
     corruption_rejected: ?bool = null,
     startup: bool = false,
+
+    fn connectionLimit(self: BuildTarget, requested: usize) usize {
+        return if (self.is_httpz) 8192 else requested;
+    }
 };
 
 const PhaseRecord = struct {
@@ -478,6 +482,9 @@ const Driver = struct {
         try argv.append(self.gpa, port_str);
         try argv.append(self.gpa, "--idle-ms");
         try argv.append(self.gpa, idle_str);
+        const limit = target.connectionLimit(max_conn);
+        try argv.append(self.gpa, "--max-conn");
+        try argv.append(self.gpa, try std.fmt.bufPrint(&mc_buf, "{d}", .{limit}));
 
         if (target.is_httpz) {
             const req_ms = @max(header_ms, body_ms);
@@ -486,10 +493,7 @@ const Driver = struct {
             try argv.append(self.gpa, try std.fmt.bufPrint(&wk_buf, "{d}", .{target.workers}));
             try argv.append(self.gpa, "--request-ms");
             try argv.append(self.gpa, req_str);
-            try argv.append(self.gpa, "--max-conn");
-            try argv.append(self.gpa, "8192");
         } else {
-            const mc_str = std.fmt.bufPrint(&mc_buf, "{d}", .{max_conn}) catch unreachable;
             const hdr_str = std.fmt.bufPrint(&hdr_buf, "{d}", .{header_ms}) catch unreachable;
             const body_str = std.fmt.bufPrint(&body_buf, "{d}", .{body_ms}) catch unreachable;
             const wr_str = std.fmt.bufPrint(&wr_buf, "{d}", .{write_ms}) catch unreachable;
@@ -497,8 +501,6 @@ const Driver = struct {
             try argv.append(self.gpa, target.mode);
             try argv.append(self.gpa, "--scheduler");
             try argv.append(self.gpa, target.scheduler);
-            try argv.append(self.gpa, "--max-conn");
-            try argv.append(self.gpa, mc_str);
             try argv.append(self.gpa, "--header-ms");
             try argv.append(self.gpa, hdr_str);
             try argv.append(self.gpa, "--body-ms");
@@ -527,7 +529,7 @@ const Driver = struct {
         if (target.startup) return common.ManagedServer.spawnReady(self.io, argv.items, chosen_port, &self.placement);
         const expected_port = if (target.is_httpz) chosen_port else null;
         var server = try common.ManagedServer.spawnPlaced(self.io, self.gpa, argv.items, expected_port, target.is_httpz, &self.placement);
-        server.connection_limit = if (target.is_httpz) 8192 else max_conn;
+        server.connection_limit = limit;
         server.idle_timeout_ms = idle_ms;
         return server;
     }
@@ -1541,6 +1543,7 @@ fn runOfferedSuiteForTarget(driver: *Driver, target: BuildTarget, pair_id: usize
 }
 
 fn runStartup(driver: *Driver, target: BuildTarget, pair_id: usize) void {
+    const idle_ms = 2000;
     const samples = driver.cfg.startup_samples orelse if (driver.cfg.quick) @as(usize, startup.min_samples) else 128;
     var trial: startup.Trial = .{};
     defer trial.deinit(driver.gpa);
@@ -1549,7 +1552,7 @@ fn runStartup(driver: *Driver, target: BuildTarget, pair_id: usize) void {
     var failure: ?anyerror = null;
     for (0..samples) |_| {
         trial.stage = .connect;
-        var server = driver.spawnBuild(cold, 2000, driver.cfg.max_conn, 5000, 5000, 10000) catch |err| {
+        var server = driver.spawnBuild(cold, idle_ms, driver.cfg.max_conn, 5000, 5000, 10000) catch |err| {
             failure = err;
             break;
         };
@@ -1584,6 +1587,8 @@ fn runStartup(driver: *Driver, target: BuildTarget, pair_id: usize) void {
             .clients = 1,
             .idle_peers = 0,
             .startup = meta,
+            .connection_limit = target.connectionLimit(driver.cfg.max_conn),
+            .idle_timeout_ms = idle_ms,
             .scheduled_requests = samples,
             .elapsed_ms = elapsed_ms,
             .successes = lat.count,

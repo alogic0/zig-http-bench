@@ -400,6 +400,12 @@ This handles fixtures that print their port before calling listen.
 The driver skips warmup, thread settling, probe connections and procfs
 snapshots between process creation and the two requests.
 
+To measure the cost of reserving a large connection pool, add
+`--max-conn 65536`. The candidate and local baseline use this limit
+(default 128). The httpz fixture uses 8192. Both startup phases record
+`connection_limit` and `idle_timeout_ms` (2000), even on a failed launch.
+The HTML report shows the limit beside the number of starts.
+
 - `startup_first` and `startup_followup` measure from the successful
   dial attempt through the exact response body. Their rates divide
   completed requests by the sum of these request intervals. The rates

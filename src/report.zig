@@ -1001,6 +1001,7 @@ fn renderPhases(w: *Writer, d: *const Data, collapse: bool) !void {
         if (p.app) |v| try w.print(" · {d} account · {d} JSON POST · {d} multipart · {d} HTML · {d} CSS · {d} JS", .{ v.account, v.json_post, v.multipart, v.html, v.css, v.js });
         if (p.startup) |meta| {
             try w.print(" · {d} independent starts · rate excludes process launch", .{meta.samples});
+            if (p.connection_limit) |limit| try w.print(" · connection limit {d}", .{limit});
             if (eq(p.workload, startup.first)) {
                 try w.print("<br>Launch to TCP p50 / p99 · {d} / {d} µs<br>Launch to response p50 / p99 · {d} / {d} µs<br>{d} refused dials before readiness", .{
                     meta.launch_to_connect_us.p50,  meta.launch_to_connect_us.p99,
@@ -1623,6 +1624,7 @@ test "startup requires complete launch timings, exact bodies and both fresh conn
     const n = startup.min_samples;
     const timing = common.LatencySummary{ .p50 = 10, .p95 = 30, .p99 = 40, .max = 55, .count = n };
     p.workload = startup.first;
+    p.connection_limit = 65536;
     p.startup = .{
         .samples = n,
         .connection_refusals = 1,
@@ -1654,7 +1656,11 @@ test "startup requires complete launch timings, exact bodies and both fresh conn
     try t.expectError(error.MissingPairs, (try Data.analyze(a, input.written(), .{})).enforce(false));
     p.workload = startup.followup;
     try record(&input.writer, p);
-    try (try Data.analyze(a, input.written(), .{})).enforce(true);
+    const data = try Data.analyze(a, input.written(), .{});
+    try data.enforce(true);
+    var html: Writer.Allocating = .init(a);
+    try renderPhases(&html.writer, &data, false);
+    try t.expectEqual(2, std.mem.count(u8, html.written(), "connection limit 65536"));
 }
 
 test "minimum sample and pair counts cannot promote an undersampled run" {

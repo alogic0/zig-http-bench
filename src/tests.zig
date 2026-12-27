@@ -315,9 +315,15 @@ test "startup validates sample bounds and preserves both phases on spawn failure
     for ([_][]const u8{ "0", "100", "4097", "invalid" }) |n|
         _ = try invoke(a, tmp.dir, &.{ cli, "bench", "--suite", "startup", "--startup-samples", n }, 2);
     _ = try invoke(a, tmp.dir, &.{ cli, "bench", "--suite", "core", "--startup-samples", "128" }, 2);
-    const rows = try invoke(a, tmp.dir, &.{ cli, "bench", "--candidate-bin", "./missing", "--quick", "--suite", "startup" }, 1);
-    try t.expectEqual(2, std.mem.count(u8, rows, "\"record_type\":\"phase\""));
-    try t.expectEqual(2, std.mem.count(u8, rows, "\"ok\":false"));
+    const rows = try invoke(a, tmp.dir, &.{
+        cli,       "bench",   "--candidate-bin", "./missing",  "--httpz-bin", "./missing-httpz",
+        "--quick", "--suite", "startup",         "--max-conn", "65536",
+    }, 1);
+    try t.expectEqual(4, std.mem.count(u8, rows, "\"record_type\":\"phase\""));
+    try t.expectEqual(4, std.mem.count(u8, rows, "\"ok\":false"));
+    try t.expectEqual(2, std.mem.count(u8, rows, "\"connection_limit\":65536"));
+    try t.expectEqual(2, std.mem.count(u8, rows, "\"connection_limit\":8192"));
+    try t.expectEqual(4, std.mem.count(u8, rows, "\"idle_timeout_ms\":2000"));
     try tmp.dir.writeFile(t.io, .{ .sub_path = "startup.ndjson", .data = rows });
     _ = try invoke(a, tmp.dir, &.{ cli, "check", "startup.ndjson" }, 1);
 }

@@ -263,7 +263,70 @@ const Comparison = struct {
     data: Summary,
     verdict: Verdict = .observed,
     reason: Text = "",
+    previous: ?Release = null,
 };
+
+const Release = struct {
+    revision: Text,
+    rate: f64,
+    p99: f64,
+    cpu: ?f64,
+    rss: ?f64,
+
+    fn optionalMedian(m: ?Ratio, pairs: usize) ?f64 {
+        const metric = m orelse return null;
+        if (metric.pairs != pairs or metric.candidate_median <= 0) return null;
+        return metric.candidate_median;
+    }
+
+    fn sample(a: Allocator, revision: Text, s: Summary) !Release {
+        return .{
+            .revision = try a.dupe(u8, revision),
+            .rate = s.rps.candidate_median,
+            .p99 = s.p99_us.candidate_median,
+            .cpu = optionalMedian(s.cpu_us_per_req, s.pairs_total),
+            .rss = optionalMedian(s.rss_kib, s.pairs_total),
+        };
+    }
+};
+
+// Keep only the latest comparable candidate for each timed fixture setup.
+// A file's parse arena is discarded as soon as its rows have been rendered.
+const Trends = std.StringHashMapUnmanaged(Release);
+
+fn updateTrend(a: Allocator, scratch: Allocator, trends: *Trends, d: *const Data, row: *Comparison) !void {
+    const s = row.data;
+    if (d.failed_phases > 0 or s.valid_pairs < 2 or s.order_sensitive or s.host_limited or
+        s.rps.candidate_median <= 0 or s.p99_us.candidate_median <= 0) return;
+    switch (row.verdict) {
+        .pass, .regression, .inconclusive => {},
+        else => return,
+    }
+    var key_text: ?Text = null;
+    var revision: ?Text = null;
+    for (d.phases.items) |p| {
+        if (!eq(p.workload, s.workload) or !eq(p.phase, s.phase)) continue;
+        if (p.saturation.limited()) return;
+        if (!eq(p.build, s.candidate_build)) continue;
+        if (p.revision.len == 0 or eq(p.revision, "unknown") or (p.measurement_ms orelse 0) == 0 or
+            p.download != null or p.upload != null or p.startup != null or p.clients == 0) return;
+        const settings = try std.json.Stringify.valueAlloc(scratch, .{
+            s.baseline_build,     s.candidate_build, p.workload,   p.phase,           p.mode,        p.scheduler,
+            p.configured_workers, p.hot_wait_ms,     p.seed,       p.clients,         p.offered_rps, p.measurement_ms,
+            p.connection_limit,   p.idle_timeout_ms, p.idle_peers, p.metrics_enabled, p.client_cpus, p.server_cpus,
+            p.zig_version,
+        }, .{});
+        if (key_text) |k| if (!eq(k, settings) or !eq(revision.?, p.revision)) return;
+        key_text = settings;
+        revision = p.revision;
+    }
+    const k = key_text orelse return;
+    const now = try Release.sample(a, revision.?, s);
+    if (trends.getPtr(k)) |last| {
+        if (!eq(last.revision, now.revision)) row.previous = last.*;
+        last.* = now;
+    } else try trends.put(a, try a.dupe(u8, k), now);
+}
 
 // Use the user's thresholds, not the producer's combined inconclusive flag.
 // That flag also covers other thresholds and optional server CPU readings.
@@ -337,7 +400,44 @@ fn key(a: Allocator, build: Text, workload: Text, phase: Text) !Text {
     return std.fmt.allocPrint(a, "{d}/{s}{d}/{s}{s}", .{ build.len, build, workload.len, workload, phase });
 }
 
+const timing_stages = .{ "ready_queue", "worker_handoff", "handler", "socket_read", "socket_write" };
+const TimingRecord = struct {
+    build: Text,
+    workload: Text,
+    phase: Text,
+    paired_run_id: usize,
+    metrics: struct {
+        ready_queue_count: ?u64 = null,
+        ready_queue_total_ns: ?u64 = null,
+        ready_queue_max_ns: ?u64 = null,
+        worker_handoff_count: ?u64 = null,
+        worker_handoff_total_ns: ?u64 = null,
+        worker_handoff_max_ns: ?u64 = null,
+        handler_count: ?u64 = null,
+        handler_total_ns: ?u64 = null,
+        handler_max_ns: ?u64 = null,
+        socket_read_count: ?u64 = null,
+        socket_read_total_ns: ?u64 = null,
+        socket_read_max_ns: ?u64 = null,
+        socket_write_count: ?u64 = null,
+        socket_write_total_ns: ?u64 = null,
+        socket_write_max_ns: ?u64 = null,
+    },
+
+    fn valid(r: TimingRecord) bool {
+        if (!labelSafe(r.build) or !labelSafe(r.workload) or !labelSafe(r.phase)) return false;
+        inline for (timing_stages) |name| {
+            const count = @field(r.metrics, name ++ "_count");
+            const total = @field(r.metrics, name ++ "_total_ns");
+            const max = @field(r.metrics, name ++ "_max_ns");
+            if ((count == null) != (total == null) or (count == null) != (max == null)) return false;
+        }
+        return true;
+    }
+};
+
 const Data = struct {
+    timings: std.ArrayList(TimingRecord) = .empty,
     phases: std.ArrayList(Phase) = .empty,
     comparisons: std.ArrayList(Comparison) = .empty,
     cycles: std.ArrayList(Cycle) = .empty,
@@ -427,7 +527,11 @@ const Data = struct {
             const s = try std.json.parseFromSliceLeaky(Soak, a, line, opts);
             if (!number(s.total_elapsed_s) or !number(s.idle_cpu_pct)) return error.InvalidRecord;
             d.soak = s;
-        } else if (!eq(kind, "metrics")) return error.InvalidRecord;
+        } else if (eq(kind, "metrics")) {
+            const rec = try std.json.parseFromSliceLeaky(TimingRecord, a, line, opts);
+            if (!rec.valid()) return error.InvalidRecord;
+            try d.timings.append(a, rec);
+        } else return error.InvalidRecord;
     }
 
     fn compare(d: *Data, a: Allocator, row: *Comparison, settings: Limits) !Verdict {
@@ -773,6 +877,14 @@ fn comparisonRows(w: *Writer, d: *const Data) !void {
         try w.writeAll("<td>");
         try pill(w, row.verdict);
         if (row.reason.len > 0) try w.print("<small class='warn'>{s}</small>", .{row.reason});
+        if (row.previous) |prev| {
+            try w.writeAll("<small>Change vs ");
+            try escape(w, prev.revision);
+            try w.print(" · rate {d:.3}× · p99 {d:.3}×", .{ s.rps.candidate_median / prev.rate, s.p99_us.candidate_median / prev.p99 });
+            if (prev.cpu) |old| if (Release.optionalMedian(s.cpu_us_per_req, s.pairs_total)) |new| try w.print(" · CPU {d:.3}×", .{new / old});
+            if (prev.rss) |old| if (Release.optionalMedian(s.rss_kib, s.pairs_total)) |new| try w.print(" · RSS {d:.3}×", .{new / old});
+            try w.writeAll("</small>");
+        }
         try w.writeAll("</td></tr>");
     }
 }
@@ -904,6 +1016,34 @@ fn renderSoak(w: *Writer, d: *const Data) !void {
 }
 
 const template = @embedFile("report.html");
+fn renderTimings(w: *Writer, records: []const TimingRecord) !void {
+    if (records.len == 0) return;
+    try w.writeAll(
+        \\<section><h2>Server timings</h2>
+        \\<p>Each snapshot covers the fixture since launch, including warmup and earlier phases.
+        \\Wall times include blocked I/O. Handler time can overlap socket operations.
+        \\A dispatch uses either queue or handoff. A dash means no timing samples.</p>
+        \\<div class="table" tabindex="0" role="region" aria-label="Cumulative server timings">
+        \\<table><thead><tr><th>Workload</th><th>Run ID</th><th>Ready queue</th><th>Worker handoff</th>
+        \\<th>Handler</th><th>Socket read</th><th>Socket write</th></tr></thead><tbody>
+    );
+    for (records) |r| {
+        try w.writeAll("<tr>");
+        try workloadCell(w, r.workload, r.phase, r.build);
+        try w.print("</small></th><td>{d}</td>", .{r.paired_run_id});
+        inline for (timing_stages) |name| {
+            const n = @field(r.metrics, name ++ "_count") orelse 0;
+            if (n > 0) {
+                const us = @as(f64, @floatFromInt(@field(r.metrics, name ++ "_total_ns").?)) / @as(f64, @floatFromInt(n)) / 1000;
+                const max = @as(f64, @floatFromInt(@field(r.metrics, name ++ "_max_ns").?)) / 1000;
+                try w.print("<td>{d:.3} µs mean<small>{d:.3} µs max · {d} calls</small></td>", .{ us, max, n });
+            } else try w.writeAll("<td>—</td>");
+        }
+        try w.writeAll("</tr>");
+    }
+    try w.writeAll("</tbody></table></div></section>");
+}
+
 const marker = "<!--content-->";
 const split = blk: {
     @setEvalBranchQuota(100_000);
@@ -967,6 +1107,7 @@ fn render(w: *Writer, d: *const Data) !void {
         try comparisonEnd(w);
     }
     if (has_soak) try renderSoak(w, d);
+    try renderTimings(w, d.timings.items);
     if (has_phases) try renderPhases(w, d, comparison and d.gap == null and d.failed_phases == 0);
     try w.writeAll(template[split + marker.len ..]);
 }
@@ -984,6 +1125,10 @@ pub fn history(io: Io, gpa: Allocator, args: []const Text) !void {
     const w = &writer.interface;
     try w.writeAll(template[0..split]);
     try w.writeAll("<div class='eyebrow'>Benchmark results</div><h1>Regression history</h1><p>Runs appear in input order. Verdicts use each run’s own baseline. Filter by workload to follow it across revisions.</p>");
+    try w.writeAll("<p>Changes compare candidate medians with the previous matching timed setup. These descriptive ratios have no paired confidence interval and do not affect verdicts.</p>");
+    var storage = std.heap.ArenaAllocator.init(gpa);
+    defer storage.deinit();
+    var trends: Trends = .empty;
     try comparisonHeader(w);
     for (args[0 .. args.len - 2], 1..) |path, i| {
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -1005,6 +1150,7 @@ pub fn history(io: Io, gpa: Allocator, args: []const Text) !void {
         try escape(w, first.revision);
         try placementLabel(w, first);
         try w.writeAll("</small></th></tr>");
+        for (d.comparisons.items) |*row| try updateTrend(storage.allocator(), a, &trends, &d, row);
         try comparisonRows(w, &d);
     }
     try comparisonEnd(w);
@@ -1397,4 +1543,95 @@ test "startup requires complete launch timings, exact bodies and both fresh conn
     p.workload = startup.followup;
     try record(&input.writer, p);
     try (try Data.analyze(a, input.written(), .{})).enforce(true);
+}
+
+test "minimum sample and pair counts cannot promote an undersampled run" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const input = try fixture(a, good_summary);
+    const pairs = try Data.analyze(a, input, try Limits.parse(&.{ "--min-pairs", "6" }));
+    try t.expectEqualStrings("Too few paired measurements", pairs.comparisons.items[0].reason);
+    const samples = try Data.analyze(a, input, try Limits.parse(&.{ "--min-p99-samples", "101" }));
+    try t.expectEqualStrings("Too few p99 observations", samples.comparisons.items[0].reason);
+    try t.expectError(error.InvalidArgument, Limits.parse(&.{ "--min-pairs", "1" }));
+    try t.expectError(error.InvalidArgument, Limits.parse(&.{ "--min-p99-samples", "0" }));
+
+    var p = good_phase;
+    p.workload = "idle_probe";
+    p.idle_peers = 8;
+    p.idle_wait_ms = 25;
+    p.idle_rounds = 32;
+    p.reused_requests = 256;
+    p.successes = 264;
+    p.latency_us.count = 256;
+    try t.expect(p.healthy());
+    p.latency_us.count = 264;
+    try t.expect(!p.healthy());
+    p.latency_us.count = 256;
+    p.idle_rounds = 31;
+    try t.expect(!p.healthy());
+}
+
+test "release thresholds apply only to matching httpz scenarios and preserve tighter caps" {
+    const limits = try Limits.parse(&.{"--release-goals"});
+    var s = good_summary;
+    s.workload = "active_json";
+    try t.expectEqualDeep(limits, limits.forSummary(s, 8));
+    s.baseline_build = "httpz";
+    try t.expectEqual(1.5, limits.forSummary(s, 8).rps);
+    try t.expectEqual(0.8, limits.forSummary(s, 8).cpu.?);
+    try t.expectEqual(1.05, limits.forSummary(s, 128).p99);
+    try t.expectEqualDeep(limits, limits.forSummary(s, 64));
+    s.workload = "traffic_70_20_5_5";
+    try t.expectEqual(1.6, limits.forSummary(s, 8).rps);
+    try t.expectEqual(0.75, limits.forSummary(s, 8).cpu.?);
+    const tighter = try Limits.parse(&.{ "--release-goals", "--max-cpu-ratio", "0.7", "--min-rps-ratio", "2" });
+    try t.expectEqualDeep(tighter, tighter.forSummary(s, 8));
+}
+
+test "history compares distinct revisions only under the same timed setup" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const d = try Data.analyze(a, try fixture(a, good_summary), .{});
+    const row = &d.comparisons.items[0];
+    var trends: Trends = .empty;
+    for (d.phases.items) |*p| {
+        p.revision = "old<&>";
+        p.clients = 8;
+        p.measurement_ms = 2000;
+        p.configured_workers = 4;
+    }
+    try updateTrend(a, a, &trends, &d, row);
+    for (d.phases.items) |*p| {
+        p.revision = "new";
+        p.configured_workers = 6;
+    }
+    try updateTrend(a, a, &trends, &d, row);
+    try t.expect(row.previous == null);
+    for (d.phases.items) |*p| p.configured_workers = 4;
+    row.data.rps.candidate_median *= 1.25;
+    try updateTrend(a, a, &trends, &d, row);
+    try t.expectEqualStrings("old<&>", row.previous.?.revision);
+    var out: Writer.Allocating = .init(a);
+    try comparisonRows(&out.writer, &d);
+    try t.expect(std.mem.indexOf(u8, out.written(), "Change vs old&lt;&amp;&gt; · rate 1.250×") != null);
+    row.previous = null;
+    try updateTrend(a, a, &trends, &d, row);
+    try t.expect(row.previous == null);
+}
+
+test "socket timing reports use cumulative operation counts and tolerate older fixtures" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d: Data = .{};
+    const prefix = "{\"record_type\":\"metrics\",\"build\":\"candidate\",\"workload\":\"get\",\"phase\":\"measure\",\"paired_run_id\":0,\"metrics\":";
+    try d.parseLine(a, prefix ++ "{\"socket_read_count\":2,\"socket_read_total_ns\":3000,\"socket_read_max_ns\":2000}}");
+    try d.parseLine(a, prefix ++ "{\"requests_total\":1}}");
+    try t.expectError(error.InvalidRecord, d.parseLine(a, prefix ++ "{\"handler_count\":2}}"));
+    var out: Writer.Allocating = .init(a);
+    try renderTimings(&out.writer, d.timings.items);
+    try t.expect(std.mem.indexOf(u8, out.written(), "1.500 µs mean<small>2.000 µs max · 2 calls") != null);
 }

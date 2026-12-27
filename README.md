@@ -169,6 +169,20 @@ regression. Overlapping intervals, single pairs and order effects are
 inconclusive. A single target checks correctness only. The HTML report
 uses default thresholds. Custom gates apply to the check command.
 
+Use `check FILE --min-pairs 6 --min-p99-samples 101 --strict` to require
+six complete pairs and at least 101 latency observations on each side of
+every measured pair. Insufficient samples yield an inconclusive verdict.
+Add `--release-goals` to apply these additional targets to httpz comparisons.
+
+| Scenario | Minimum rate ratio | Maximum CPU per request ratio | Maximum p99 ratio |
+| --- | ---: | ---: | ---: |
+| JSON at 8 clients | 1.50 | 0.80 | 1.10 |
+| 70/20/5/5 traffic at 8 clients | 1.60 | 0.75 | 1.10 |
+| At least 128 active clients | 0.95 | optional | 1.05 |
+
+Tighter explicit limits still apply. Other baselines keep the ordinary
+thresholds. A check assesses only the scenarios present in the input.
+
 | Exit | Meaning |
 | ---: | --- |
 | 0 | Passed, or inconclusive without `--strict` |
@@ -188,6 +202,15 @@ report shows the original baselines, paired intervals and default verdicts
 for each file. Search for a workload or revision and select “Needs review”
 to follow regressions and inconclusive measurements. Runs retain independent
 baselines. Use `compare` first for single-target captures.
+
+For timed managed workloads, set `--revision LABEL` on each capture.
+History also shows the change in candidate medians since the last matching
+revision. These ratios are descriptive. The tool matches workload, phase,
+baseline name, mode, scheduler, configured workers, hot wait, duration, load,
+capacity, idle settings, instrumentation, seed, CPU lists and Zig version.
+Use the same machine, fixture contract and build flags throughout. The
+report skips these ratios for legacy files without a duration, failed runs,
+single pairs, saturation and order effects.
 
 ### CPU placement and saturation
 
@@ -220,6 +243,37 @@ response bytes. The phase records the completed counts under `traffic`.
 Partial cycles can slightly change proportions. This synthetic mix is
 separate from `mixed`, which keeps 120 idle connections alongside eight
 active clients. The `full` suite includes `traffic`.
+
+The opt-in `--suite app` needs web fixtures with the application routes.
+Each client cycles through four authenticated account lookups, two JSON
+searches, one 64 KiB multipart import and one each of HTML, CSS and JS.
+Clients start at different positions. Checks cover the bearer token,
+session and locale cookies, account path and query, and exact response
+bodies. A preflight tests rejection of invalid credentials, malformed JSON
+and corrupt file content. The `app` counts show the actual mix. Assets
+are in memory and the credentials and records are synthetic.
+
+Use `--suite workers --worker-sweep auto,4,6,8 --active-clients 128` for
+an epoll JSON sweep. The default grid is `auto,1,2,4,8,16`. Specify up to
+16 distinct limits from 1 to 512, with `auto` or `0` for the server default.
+Each pair rotates the order of settings. Every cell uses a fresh process,
+the same connection limit and its own warmup. Only the candidate's limit
+changes. Each supplied reference runs again for each cell. Compare
+`worker_json` phases by label and inspect saturation before choosing a limit.
+
+Idle stages repeat the full gap and reuse every open connection until
+they reach `--idle-samples` observations (101 to 4096, default 256, quick
+101). Setup requests count toward successes but never toward reuse
+latency. The driver records the number of rounds and the gap. Allow time
+for all rounds, especially at eight peers. Older idle captures with fewer
+than 101 observations per stage are inconclusive.
+
+For a separate diagnostic run, use `--metrics 1` and open the HTML report.
+The server timings table shows counts, means and maxima for the ready
+queue, worker handoff, handler and socket operations when available.
+Snapshots are cumulative since fixture startup and can include warmup,
+prior phases and the metrics request itself. Times overlap and include
+blocking I/O. Instrumentation adds work, so leave it off for release tests.
 
 `bench` and `soak` support the server-specific protocol extracted from
 `zig-http-server/bench`. That repository builds its own fixture binaries,

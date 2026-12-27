@@ -266,6 +266,7 @@ const SummaryRecord = struct {
     matched_uploads: bool,
     cpu_us_per_gib: ?common.RatioStats,
     p99_us: common.RatioStats,
+    request_p99_us: ?common.RatioStats,
     ttfb_p99_us: ?common.RatioStats,
     startup: ?struct {
         launch_to_connect_p50_us: common.RatioStats,
@@ -289,6 +290,7 @@ const StoredSample = struct {
     rps: f64,
     cpu_us_per_req: f64,
     p99_us: f64,
+    request_p99_us: u64,
     launch_to_connect_p50_us: f64,
     launch_to_connect_p99_us: f64,
     launch_to_response_p50_us: f64,
@@ -388,6 +390,7 @@ const Driver = struct {
                 .rps = rec.rps,
                 .cpu_us_per_req = rec.cpu_us_per_req,
                 .p99_us = @floatFromInt(rec.latency_us.p99),
+                .request_p99_us = if (rec.request_latency_us) |r| if (r.count >= Offered.min_p99_samples) r.p99 else 0 else 0,
                 .launch_to_connect_p50_us = if (rec.startup) |m| @floatFromInt(m.launch_to_connect_us.p50) else 0,
                 .launch_to_connect_p99_us = if (rec.startup) |m| @floatFromInt(m.launch_to_connect_us.p99) else 0,
                 .launch_to_response_p50_us = if (rec.startup) |m| @floatFromInt(m.launch_to_response_us.p50) else 0,
@@ -752,7 +755,7 @@ fn runWorkloadPhase(
     var is_ok = !merged_lat.lost_samples and !merged_ttfb.lost_samples and total_errs.total() == 0 and total_ok > 0 and (!spec.keep_alive or reuse_ok) and
         (scheduled == 0 or total_ok == scheduled);
     if (scheduled > 0 and total_ok != scheduled and first_err.len == 0) first_err = "missed_offered_load";
-    if (measure_rates and (!merged_timings.complete(total_ok) or attempts != scheduled)) {
+    if (measure_rates and (!merged_timings.complete(total_ok) or lat_sum.count != scheduled or attempts != scheduled)) {
         is_ok = false;
         if (first_err.len == 0) first_err = "incomplete_rate_samples";
     }
@@ -2026,9 +2029,33 @@ fn throughputTarget(base_name: []const u8, workload: []const u8) f64 {
     return if (compare_httpz and must_beat) 1.0 else 0.95;
 }
 
-fn orderEffect(driver: *Driver, key: WorkloadKey, base_name: []const u8) !order.Effect {
+const SamplePair = [2]?*const StoredSample;
+const Diagnostics = struct {
+    effect: order.Effect = .{},
+    request_p99_us: ?common.RatioStats = null,
+};
+
+// Use the same matched IDs as the order check. Report no interval if a
+// target missed any rate point in this comparison, including the final pair.
+fn pairedRequestP99(gpa: Allocator, pairs: []const SamplePair, seed: u64) !?common.RatioStats {
+    if (pairs.len < 2) return null;
+    const values = try gpa.alloc(f64, 2 * pairs.len);
+    defer gpa.free(values);
+    for (pairs, 0..) |pair, i| {
+        for (pair, 0..) |maybe, side| {
+            const sample = maybe orelse return null;
+            if (sample.request_p99_us == 0) return null;
+            values[side * pairs.len + i] = @floatFromInt(sample.request_p99_us);
+        }
+    }
+    const stats = common.computePairedRatioStats(gpa, values[0..pairs.len], values[pairs.len..], 1, seed);
+    if (stats.pairs != pairs.len or stats.ci95_low <= 0) return null;
+    return stats;
+}
+
+fn pairedDiagnostics(driver: *Driver, key: WorkloadKey, base_name: []const u8, seed: u64) !Diagnostics {
     if (std.mem.eql(u8, base_name, "candidate")) return .{};
-    const by_pair = try driver.gpa.alloc([2]?*const StoredSample, driver.cfg.pairs);
+    const by_pair = try driver.gpa.alloc(SamplePair, driver.cfg.pairs);
     defer driver.gpa.free(by_pair);
     @memset(by_pair, .{ null, null });
     for (driver.samples.items) |*s| {
@@ -2047,7 +2074,53 @@ fn orderEffect(driver: *Driver, key: WorkloadKey, base_name: []const u8) !order.
             .p99_ratio = if (b.p99_us > 0) c.p99_us / b.p99_us else 0,
         });
     }
-    return order.inspect(driver.gpa, observations.items);
+    return .{
+        .effect = try order.inspect(driver.gpa, observations.items),
+        .request_p99_us = if (std.mem.eql(u8, key.workload, RateSweep.workload))
+            try pairedRequestP99(driver.gpa, by_pair, seed)
+        else
+            null,
+    };
+}
+
+test "paired request p99 matches run IDs and requires complete positive values" {
+    const t = std.testing;
+    var driver: Driver = .{
+        .io = t.io,
+        .gpa = t.allocator,
+        .cfg = .{ .pairs = 3 },
+        .placement = undefined,
+        .tw_limit = null,
+        .revision = "test",
+        .out = .{ .io = t.io },
+    };
+    defer driver.deinit();
+    const key: WorkloadKey = .{ .workload = "rate_json", .phase = "rps_1000" };
+    var sample = std.mem.zeroes(StoredSample);
+    sample.workload = key.workload;
+    sample.phase = key.phase;
+    sample.ok = true;
+    sample.p99_us = 400;
+    sample.rps = 1000;
+    for ([_]u64{ 10, 100, 50, 25, 30, 200 }, [_]usize{ 0, 1, 2, 2, 0, 1 }, 0..) |p99, id, i| {
+        sample.build = if (i < 3) "baseline" else "candidate";
+        sample.paired_run_id = id;
+        sample.request_p99_us = p99;
+        try driver.samples.append(t.allocator, sample);
+    }
+    const result = (try pairedDiagnostics(&driver, key, "baseline", 42)).request_p99_us.?;
+    try t.expectEqual(3, result.pairs);
+    try t.expectEqual(50, result.baseline_median);
+    try t.expectEqual(30, result.candidate_median);
+    try t.expectEqual(2, result.ratio_median);
+    try t.expectEqual(0.5, result.ci95_low);
+    try t.expectEqual(3, result.ci95_high);
+    try t.expect((try pairedDiagnostics(&driver, key, "candidate", 42)).request_p99_us == null);
+    driver.samples.items[5].ok = false;
+    try t.expect((try pairedDiagnostics(&driver, key, "baseline", 42)).request_p99_us == null);
+    driver.samples.items[5].ok = true;
+    driver.samples.items[4].request_p99_us = 0;
+    try t.expect((try pairedDiagnostics(&driver, key, "baseline", 42)).request_p99_us == null);
 }
 
 fn emitSummariesAndTables(driver: *Driver, suites: SuiteFlags, base_name: []const u8) !void {
@@ -2091,7 +2164,8 @@ fn emitSummariesAndTables(driver: *Driver, suites: SuiteFlags, base_name: []cons
         else
             null;
 
-        const effect = try orderEffect(driver, k, base_name);
+        const diag = try pairedDiagnostics(driver, k, base_name, driver.cfg.seed ^ (idx * 17 + 11));
+        const effect = diag.effect;
         if (effect.sensitive) common.logStderr(io, "[warn] {s}/{s} vs {s} depends on run order\n", .{ k.workload, k.phase, base_name });
         const limited = for (driver.samples.items) |sample| {
             if (sample.host_limited and std.mem.eql(u8, sample.workload, k.workload) and std.mem.eql(u8, sample.phase, k.phase) and
@@ -2136,6 +2210,7 @@ fn emitSummariesAndTables(driver: *Driver, suites: SuiteFlags, base_name: []cons
             .matched_uploads = is_upload and driver.cfg.matched_uploads,
             .cpu_us_per_gib = cpu_gib_s,
             .p99_us = p99_s,
+            .request_p99_us = diag.request_p99_us,
             .ttfb_p99_us = ttfb_s,
             .startup = if (std.mem.eql(u8, k.workload, startup.first)) .{
                 .launch_to_connect_p50_us = collectPairedMetric(driver, base_name, "candidate", k.workload, k.phase, "launch_to_connect_p50_us", 1.0, idx * 17 + 7, &b_fails, &c_fails, &pairs_total),

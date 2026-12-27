@@ -339,6 +339,14 @@ same successful requests. Each client can have one request in flight.
 - `request_latency_us` runs from the actual attempt through the response,
   including a fresh connection when needed.
 
+For each rate, `summary.p99_us` compares scheduled latency and controls
+the p99 gate. The optional `summary.request_p99_us` estimates how latency
+changed after the attempt started. It pairs candidate and reference p99s
+by run ID and reports the median ratio with a 95% bootstrap interval.
+`check`, `report` and `history` show this diagnostic separately. It requires
+two or more complete pairs, at least 101 observations per run and positive
+request p99s. Older files without this field keep their original verdicts.
+
 Do not add the p99 values. They can come from different requests.
 `scheduled_requests` counts planned arrivals and `attempts` counts actual
 starts, including failed attempts. `missed_arrivals` counts the difference.

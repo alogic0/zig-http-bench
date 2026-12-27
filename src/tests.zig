@@ -106,6 +106,71 @@ test "rate sweeps validate options and report scheduled arrivals even on spawn f
     _ = try invoke(a, tmp.dir, &.{ cli, "check", "failed-rates.ndjson" }, 1);
 }
 
+test "rate check and report expose paired request p99 while only scheduled p99 gates" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const cli = try Io.Dir.cwd().realPathFileAlloc(t.io, @import("bins").cli, a);
+    const check = [_][]const u8{ cli, "check", "rates.ndjson", "--strict" };
+    const unchanged = common.computePairedRatioStats(a, &.{ 100, 100 }, &.{ 100, 100 }, 1, 42);
+    const doubled = common.computePairedRatioStats(a, &.{ 20, 20 }, &.{ 40, 40 }, 1, 42);
+    const Case = enum { complete, legacy, zero, missing, failed };
+    for (std.enums.values(Case)) |case| {
+        var file: Io.Writer.Allocating = .init(a);
+        for (0..2) |id| {
+            for ([_][]const u8{ "baseline", "candidate" }, 0..) |name, i| {
+                if (case == .missing and i == 1 and id == 1) continue;
+                const request: u64 = if (i == 0) 20 else if (case == .zero and id == 0) 0 else 40;
+                try std.json.Stringify.value(.{
+                    .record_type = "phase",
+                    .workload = "rate_json",
+                    .phase = "rps_1000",
+                    .build = name,
+                    .paired_run_id = id,
+                    .clients = 8,
+                    .measurement_ms = 1000,
+                    .offered_rps = 1000,
+                    .scheduled_requests = 1000,
+                    .attempts = 1000,
+                    .missed_arrivals = 0,
+                    .successes = 1000,
+                    .rps = 1000,
+                    .ok = case != .failed or i != 0,
+                    .latency_us = .{ .p99 = 100, .count = 1000 },
+                    .schedule_delay_us = .{ .p99 = 100 - request, .count = 1000 },
+                    .request_latency_us = .{ .p99 = request, .count = 1000 },
+                }, .{}, &file.writer);
+                try file.writer.writeByte('\n');
+            }
+        }
+        try std.json.Stringify.value(.{
+            .record_type = "summary",
+            .workload = "rate_json",
+            .phase = "rps_1000",
+            .baseline_build = "baseline",
+            .candidate_build = "candidate",
+            .pairs_total = 2,
+            .valid_pairs = 2,
+            .rps = unchanged,
+            .p99_us = unchanged,
+            .request_p99_us = if (case == .legacy) null else doubled,
+        }, .{ .emit_null_optional_fields = false }, &file.writer);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "rates.ndjson", .data = file.written() });
+        const result = try invoke(a, tmp.dir, &check, if (case == .missing or case == .failed) 1 else 0);
+        const present = case == .complete;
+        try t.expectEqual(present, std.mem.indexOf(u8, result, "request p99 2.000× [2.000, 2.000]") != null);
+        if (present) {
+            try t.expect(std.mem.indexOf(u8, result, "scheduled p99 [1.000, 1.000]") != null);
+            _ = try invoke(a, tmp.dir, &(check ++ .{ "--max-p99-ratio", "0.95" }), 3);
+        }
+        _ = try invoke(a, tmp.dir, &.{ cli, "report", "rates.ndjson", "--html", "rates.html" }, 0);
+        const html = try tmp.dir.readFileAlloc(t.io, "rates.html", a, .limited(1024 * 1024));
+        try t.expectEqual(present, std.mem.indexOf(u8, html, "Request p99 · diagnostic") != null);
+    }
+}
+
 test "application runs require web fixtures, a nonzero duration and bounded clients" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

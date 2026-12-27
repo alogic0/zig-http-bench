@@ -218,6 +218,7 @@ const Summary = struct {
     candidate_failures: usize = 0,
     rps: Ratio,
     p99_us: Ratio,
+    request_p99_us: ?Ratio = null,
     cpu_us_per_req: ?Ratio = null,
     rss_kib: ?Ratio = null,
     notes: Text = "",
@@ -288,6 +289,12 @@ const Comparison = struct {
     verdict: Verdict = .observed,
     reason: Text = "",
     previous: ?Release = null,
+    has_request_p99: bool = false,
+
+    fn requestP99(row: *const Comparison, d: *const Data) ?Ratio {
+        if (d.invalid_line != 0 or d.gap != null or !row.has_request_p99) return null;
+        return row.data.request_p99_us;
+    }
 };
 
 const Release = struct {
@@ -403,6 +410,7 @@ const Series = struct {
     idle_wait_ms: ?u32 = null,
     measured_ms: ?u64 = null,
     missing_rss: bool = false,
+    request_p99_valid: bool = true,
     transfer: ?Transfer = null,
     ids: std.AutoHashMapUnmanaged(usize, void) = .empty,
     failed: bool = false,
@@ -517,6 +525,8 @@ const Data = struct {
             d.gap = "Inconsistent phase settings";
         }
         s.min_samples = @min(s.min_samples, p.latency_us.count);
+        if (!p.isRate() or p.request_latency_us == null or p.request_latency_us.?.p99 == 0)
+            s.request_p99_valid = false;
         if ((p.rss_kib orelse 0) == 0) s.missing_rss = true;
         if (!std.meta.eql(s.transfer, Transfer.from(p))) d.gap = "Inconsistent transfer settings";
         if (s.matched_downloads != (p.download != null)) d.gap = "Mixed download validation modes";
@@ -543,6 +553,7 @@ const Data = struct {
             const s = try std.json.parseFromSliceLeaky(Summary, a, line, opts);
             if (!labelSafe(s.workload) or !labelSafe(s.phase) or !labelSafe(s.baseline_build) or !labelSafe(s.candidate_build) or
                 s.valid_pairs > s.pairs_total or !validRatio(s.rps) or !validRatio(s.p99_us) or
+                !validRatio(s.request_p99_us orelse .{}) or
                 !validRatio(s.cpu_us_per_req orelse .{}) or !validRatio(s.rss_kib orelse .{})) return error.InvalidRecord;
             try d.comparisons.append(a, .{ .data = s });
         } else if (eq(kind, "soak_cycle")) {
@@ -623,6 +634,14 @@ const Data = struct {
         if (@min(base.?.min_samples, cand.?.min_samples) < required) {
             row.reason = "Too few p99 observations";
             return .inconclusive;
+        }
+        // A request-time interval is an optional diagnostic. The scheduled
+        // latency interval remains the only p99 input to the gate.
+        if (s.request_p99_us) |r| {
+            row.has_request_p99 = r.pairs == s.pairs_total and r.ci95_low > 0 and
+                r.baseline_median > 0 and r.candidate_median > 0 and
+                base.?.request_p99_valid and cand.?.request_p99_valid and
+                @min(base.?.min_samples, cand.?.min_samples) >= Offered.min_p99_samples;
         }
         if (s.host_limited or base.?.host_limited or cand.?.host_limited) {
             row.reason = "Generator CPU or TIME_WAIT near capacity";
@@ -785,10 +804,11 @@ pub fn check(io: Io, gpa: Allocator, args: []const Text) !void {
     for (data.comparisons.items) |row| {
         if (row.verdict == .observed or row.verdict == .unsupported) continue;
         const s = row.data;
-        try w.print("{s} {s} vs {s}  {s}/{s}  pairs {d}/{d}  RPS [{d:.3}, {d:.3}]  p99 [{d:.3}, {d:.3}]", .{
-            row.verdict.label(), s.candidate_build, s.baseline_build,  s.workload,         s.phase, s.valid_pairs, s.pairs_total,
-            s.rps.ci95_low,      s.rps.ci95_high,   s.p99_us.ci95_low, s.p99_us.ci95_high,
+        try w.print("{s} {s} vs {s}  {s}/{s}  pairs {d}/{d}  RPS [{d:.3}, {d:.3}]  {s}p99 [{d:.3}, {d:.3}]", .{
+            row.verdict.label(), s.candidate_build, s.baseline_build,                                      s.workload,        s.phase,            s.valid_pairs, s.pairs_total,
+            s.rps.ci95_low,      s.rps.ci95_high,   if (eq(s.workload, "rate_json")) "scheduled " else "", s.p99_us.ci95_low, s.p99_us.ci95_high,
         });
+        if (row.requestP99(&data)) |r| try w.print("  request p99 {d:.3}× [{d:.3}, {d:.3}] (diagnostic)", .{ r.ratio_median, r.ci95_low, r.ci95_high });
         if (limits.cpu != null or limits.release_goals) {
             const cpu = s.cpu_us_per_req orelse Ratio{};
             if (cpu.pairs == s.pairs_total and cpu.pairs > 0) {
@@ -846,16 +866,24 @@ fn position(value: f64) f64 {
     return if (value <= 0.5) 0 else if (value >= 2) 100 else 50 + @log2(value) * 50;
 }
 
-fn plot(w: *Writer, r: Ratio, threshold: ?f64, higher_better: bool, sensitive: bool) !void {
+fn plot(w: *Writer, r: Ratio, threshold: ?f64, higher_better: bool, sensitive: bool, request: ?Ratio) !void {
     if (r.pairs == 0) return w.writeAll("<td>—</td>");
     const color = if (sensitive) "inconclusive" else if (threshold) |limit| @tagName(judge(r, limit, higher_better)) else "";
-    try w.print("<td class='ratio {s}'><b>{d:.3}×</b>", .{ color, r.ratio_median });
+    try w.print("<td class='ratio {s}'>", .{color});
+    if (request != null) try w.writeAll("<small>Scheduled p99</small>");
+    try w.print("<b>{d:.3}×</b>", .{r.ratio_median});
     if (r.pairs >= 2) try w.print("<span>[{d:.3}, {d:.3}]</span>", .{ r.ci95_low, r.ci95_high });
     const left = position(r.ci95_low);
     try w.print("<div class='plot' aria-hidden='true'><i style='left:{d:.2}%;width:{d:.2}%'></i><em style='left:{d:.2}%'></em></div>", .{
         left, position(r.ci95_high) - left, position(r.ratio_median),
     });
-    try w.print("<small>{d:.2} → {d:.2}</small></td>", .{ r.baseline_median, r.candidate_median });
+    try w.print("<small>{d:.2} → {d:.2}</small>", .{ r.baseline_median, r.candidate_median });
+    if (request) |req| {
+        try w.print("<small>Request p99 · diagnostic</small><strong>{d:.3}×</strong><span>[{d:.3}, {d:.3}]</span><small>{d:.2} → {d:.2}</small>", .{
+            req.ratio_median, req.ci95_low, req.ci95_high, req.baseline_median, req.candidate_median,
+        });
+    }
+    try w.writeAll("</td>");
 }
 
 fn workloadCell(w: *Writer, name: Text, phase: Text, target: Text) !void {
@@ -908,10 +936,10 @@ fn comparisonRows(w: *Writer, d: *const Data) !void {
         if (row.verdict == .unsupported or row.verdict == .incomplete or row.verdict == .failed) {
             try w.writeAll("<td colspan='4'>No reliable comparison</td>");
         } else {
-            try plot(w, s.rps, (Limits{}).rps, true, s.order_sensitive or s.host_limited);
-            try plot(w, s.p99_us, (Limits{}).p99, false, s.order_sensitive or s.host_limited);
-            try plot(w, s.cpu_us_per_req orelse .{}, null, false, false);
-            try plot(w, s.rss_kib orelse .{}, null, false, false);
+            try plot(w, s.rps, (Limits{}).rps, true, s.order_sensitive or s.host_limited, null);
+            try plot(w, s.p99_us, (Limits{}).p99, false, s.order_sensitive or s.host_limited, row.requestP99(d));
+            try plot(w, s.cpu_us_per_req orelse .{}, null, false, false, null);
+            try plot(w, s.rss_kib orelse .{}, null, false, false, null);
         }
         try w.writeAll("<td>");
         try pill(w, row.verdict);
@@ -1803,7 +1831,7 @@ fn collectRates(a: Allocator, d: *Data) !void {
             row.missed += p.missed_arrivals orelse 0;
             failed = failed or !p.healthy();
             limited = limited or p.saturation.limited();
-            sparse = sparse or p.latency_us.count < 101;
+            sparse = sparse or p.latency_us.count < Offered.min_p99_samples;
         }
         if (failed or limited or sparse or d.gap != null or d.invalid_line != 0) {
             row.status = if (failed) "Incomplete load" else if (limited) "Generator limited" else "Insufficient data";

@@ -127,6 +127,9 @@ test "mixed traffic has a fixed route distribution per connection" {
 // Arrival i belongs to client i % clients. Compute its time directly to avoid
 // accumulating rounding error at rates that do not divide one second.
 pub const Offered = struct {
+    /// Keep p99 below the sample maximum for rate diagnostics.
+    pub const min_p99_samples = 101;
+
     /// Expected dimensions, including targets or rates that may be missing
     /// entirely if a sweep was interrupted.
     pub const Plan = struct { points: usize, targets: usize, pairs: usize };

@@ -581,7 +581,9 @@ const Data = struct {
         }
         if (eq(s.baseline_build, s.candidate_build)) return .observed;
         const limits = settings.forSummary(s, cand.?.clients);
-        if (base.?.idle_rounds != cand.?.idle_rounds or base.?.idle_wait_ms != cand.?.idle_wait_ms or base.?.measured_ms != cand.?.measured_ms) {
+        if (base.?.clients != cand.?.clients or base.?.idle_rounds != cand.?.idle_rounds or
+            base.?.idle_wait_ms != cand.?.idle_wait_ms or base.?.measured_ms != cand.?.measured_ms)
+        {
             row.reason = "Mismatched measurement settings";
             return .incomplete;
         }
@@ -1588,6 +1590,25 @@ test "release thresholds apply only to matching httpz scenarios and preserve tig
     try t.expectEqual(0.75, limits.forSummary(s, 8).cpu.?);
     const tighter = try Limits.parse(&.{ "--release-goals", "--max-cpu-ratio", "0.7", "--min-rps-ratio", "2" });
     try t.expectEqualDeep(tighter, tighter.forSummary(s, 8));
+}
+
+test "a release gate cannot compare different active client counts" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d: Data = .{};
+    for (0..2) |pair| {
+        var p = good_phase;
+        p.paired_run_id = pair;
+        p.clients = 128;
+        try d.addPhase(a, p);
+        p.build = "baseline";
+        p.clients = 8;
+        try d.addPhase(a, p);
+    }
+    var row: Comparison = .{ .data = good_summary };
+    try t.expectEqual(Verdict.incomplete, try d.compare(a, &row, .{ .release_goals = true }));
+    try t.expectEqualStrings("Mismatched measurement settings", row.reason);
 }
 
 test "history compares distinct revisions only under the same timed setup" {

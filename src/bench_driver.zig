@@ -67,9 +67,10 @@ const SuiteFlags = struct {
                 flags.idle = true;
                 flags.mixed = true;
             } else if (std.mem.eql(u8, tok, "full")) {
-                const explicit_app = flags.app;
-                flags = enableFull();
-                flags.app = explicit_app;
+                const full = enableFull();
+                inline for (@typeInfo(SuiteFlags).@"struct".field_names) |name| {
+                    if (@field(full, name)) @field(flags, name) = true;
+                }
             } else if (std.mem.eql(u8, tok, "core")) {
                 flags.core = true;
             } else if (std.mem.eql(u8, tok, "json")) {
@@ -996,6 +997,13 @@ const WorkerSweep = struct {
         }
     }
 };
+
+test "full is additive regardless of suite order" {
+    const first = try SuiteFlags.parse("app,workers,json,full");
+    const last = try SuiteFlags.parse("full,app,workers,json");
+    try std.testing.expectEqualDeep(first, last);
+    try std.testing.expect(first.app and first.workers and first.json and first.traffic);
+}
 
 test "worker sweeps reject duplicate or unbounded settings and preserve labels" {
     const grid = try WorkerSweep.parse("auto,2,8");

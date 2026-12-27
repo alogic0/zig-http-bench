@@ -188,8 +188,8 @@ const Run = struct {
         p.client_cpu_us = common.readSelfCpuUs() -| cpu;
         const after = if (d.pid) |pid| common.readProcStat(io, gpa, pid) else common.ProcStat{};
         p.time_wait = order.timeWait(io) catch null;
-        var lat: common.LatencyRecorder = .{};
-        var ttfb: common.LatencyRecorder = .{};
+        var lat: common.LatencyAggregate = .{};
+        var ttfb: common.LatencyAggregate = .{};
         defer lat.deinit(gpa);
         defer ttfb.deinit(gpa);
         var detail: Text = "";

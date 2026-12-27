@@ -69,18 +69,6 @@ pub const LatencyRecorder = struct {
         }
     }
 
-    pub fn mergeFrom(self: *LatencyRecorder, gpa: Allocator, other: *const LatencyRecorder) void {
-        self.lost_samples = self.lost_samples or other.lost_samples;
-        self.count += other.count;
-        if (other.max_us > self.max_us) self.max_us = other.max_us;
-        for (0..32) |i| self.buckets[i] += other.buckets[i];
-        if (other.samples.items.len > 0) {
-            self.samples.appendSlice(gpa, other.samples.items) catch {
-                self.lost_samples = true;
-            };
-        }
-    }
-
     pub fn summarize(self: *LatencyRecorder) LatencySummary {
         if (self.count == 0) return .{};
         var out = LatencySummary{
@@ -105,6 +93,145 @@ pub const LatencyRecorder = struct {
         return @min(@as(usize, 31), @as(usize, bit) + 1);
     }
 };
+
+/// Borrow the completed workers' reservoirs until summarize returns. Sorting
+/// happens after the measured interval and needs no second copy of the samples.
+pub const LatencyAggregate = struct {
+    sources: std.ArrayList(*LatencyRecorder) = .empty,
+    count: u64 = 0,
+    lost_samples: bool = false,
+
+    pub fn deinit(self: *LatencyAggregate, gpa: Allocator) void {
+        self.sources.deinit(gpa);
+    }
+
+    pub fn mergeFrom(self: *LatencyAggregate, gpa: Allocator, source: *LatencyRecorder) void {
+        self.lost_samples = self.lost_samples or source.lost_samples;
+        if (source.count == 0) return;
+        self.count += source.count;
+        if (source.samples.items.len == 0) self.lost_samples = true;
+        self.sources.append(gpa, source) catch {
+            self.lost_samples = true;
+        };
+    }
+
+    fn order(value: u64, sample: u64) std.math.Order {
+        return std.math.order(value, sample);
+    }
+
+    // Find the first value whose weighted cumulative count exceeds the
+    // requested fraction. For uncapped clients this selects exactly the
+    // same zero-based rank as sorting all observations together.
+    fn percentile(self: *const LatencyAggregate, percent: u64, high: u64) u64 {
+        // Keep fractional observations when population / sample size is
+        // nonintegral. Integer addition makes client order immaterial.
+        const scale: u128 = 1_000_000_000;
+        const target = self.count * scale * percent / 100;
+        var lo: u64 = 0;
+        var hi = high;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            var cumulative: u128 = 0;
+            for (self.sources.items) |source| {
+                const samples = source.samples.items;
+                const n = std.sort.upperBound(u64, samples, mid, order);
+                if (source.count == samples.len) {
+                    cumulative += n * scale;
+                    continue;
+                }
+                const product = @as(u128, n) * source.count;
+                cumulative += product / samples.len * scale + product % samples.len * scale / samples.len;
+            }
+            if (cumulative > target) hi = mid else lo = mid + 1;
+        }
+        return lo;
+    }
+
+    pub fn summarize(self: *const LatencyAggregate) LatencySummary {
+        var out: LatencySummary = .{ .count = self.count };
+        var highest_sample: u64 = 0;
+        for (self.sources.items) |source| {
+            out.max = @max(out.max, source.max_us);
+            for (&out.log2_buckets, source.buckets) |*dst, n| dst.* += n;
+            const samples = source.samples.items;
+            if (samples.len == 0) continue;
+            std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+            highest_sample = @max(highest_sample, samples[samples.len - 1]);
+        }
+        if (self.count > 0 and !self.lost_samples) {
+            out.p50 = self.percentile(50, highest_sample);
+            out.p95 = self.percentile(95, highest_sample);
+            out.p99 = self.percentile(99, highest_sample);
+        }
+        return out;
+    }
+};
+
+test "merged quantiles weight saturated clients by traffic, independent of merge order" {
+    const t = std.testing;
+    var fast: LatencyRecorder = .{ .max_stored_samples = 9 };
+    defer fast.deinit(t.allocator);
+    var slow: LatencyRecorder = .{ .max_stored_samples = 9 };
+    defer slow.deinit(t.allocator);
+    for (0..999) |_| fast.record(t.allocator, 8);
+    for (0..10) |_| slow.record(t.allocator, 512);
+    for ([_]bool{ false, true }) |reverse| {
+        var aggregate: LatencyAggregate = .{};
+        defer aggregate.deinit(t.allocator);
+        aggregate.mergeFrom(t.allocator, if (reverse) &slow else &fast);
+        aggregate.mergeFrom(t.allocator, if (reverse) &fast else &slow);
+        const result = aggregate.summarize();
+        try t.expectEqual(1009, result.count);
+        try t.expectEqual(8, result.p50);
+        try t.expectEqual(8, result.p95);
+        try t.expectEqual(8, result.p99);
+        try t.expectEqual(512, result.max);
+        try t.expectEqual(10, result.log2_buckets[10]);
+    }
+    // Crossing the 1% boundary must move p99 even though the sample
+    // contents and both reservoir sizes are unchanged.
+    slow.record(t.allocator, 512);
+    var more: LatencyAggregate = .{};
+    defer more.deinit(t.allocator);
+    more.mergeFrom(t.allocator, &fast);
+    more.mergeFrom(t.allocator, &slow);
+    try t.expectEqual(512, more.summarize().p99);
+}
+
+test "merged quantiles agree with all observations through ties and exact rank boundaries" {
+    const t = std.testing;
+    var clients: [4]LatencyRecorder = @splat(.{});
+    defer for (&clients) |*c| c.deinit(t.allocator);
+    var all: LatencyRecorder = .{};
+    defer all.deinit(t.allocator);
+    for (0..201) |i| {
+        var merged: LatencyAggregate = .{};
+        defer merged.deinit(t.allocator);
+        for (&clients) |*c| merged.mergeFrom(t.allocator, c);
+        try t.expectEqualDeep(all.summarize(), merged.summarize());
+        const us = if (i == 1) std.math.maxInt(u64) else i * 13 % 31;
+        all.record(t.allocator, us);
+        clients[i % 3].record(t.allocator, us);
+    }
+}
+
+test "lost samples cannot yield a usable aggregate" {
+    const t = std.testing;
+    var client: LatencyRecorder = .{};
+    defer client.deinit(t.allocator);
+    client.record(t.allocator, 42);
+    var merged: LatencyAggregate = .{};
+    defer merged.deinit(t.allocator);
+    merged.mergeFrom(t.failing_allocator, &client);
+    try t.expect(merged.lost_samples);
+    try t.expectEqual(0, merged.summarize().p99);
+    var other: LatencyAggregate = .{};
+    defer other.deinit(t.allocator);
+    client.lost_samples = true;
+    other.mergeFrom(t.allocator, &client);
+    try t.expect(other.lost_samples);
+    try t.expectEqual(0, other.summarize().p99);
+}
 
 pub const ProcStat = struct {
     cpu_us: u64 = 0,

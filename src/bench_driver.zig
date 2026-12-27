@@ -704,16 +704,16 @@ fn runWorkloadPhase(
 
     var total_ok: u64 = 0;
     var attempts: usize = 0;
-    var merged_timings: Offered.Timings = .{};
+    var merged_timings: Offered.Aggregate = .{};
     defer merged_timings.deinit(gpa);
     var traffic: worker_mod.Traffic = .{};
     var app: worker_mod.App = .{};
     var total_reused: u64 = 0;
     var total_bytes: u64 = 0;
     var total_errs: common.ErrorsByStage = .{};
-    var merged_lat: common.LatencyRecorder = .{};
+    var merged_lat: common.LatencyAggregate = .{};
     defer merged_lat.deinit(gpa);
-    var merged_ttfb: common.LatencyRecorder = .{};
+    var merged_ttfb: common.LatencyAggregate = .{};
     defer merged_ttfb.deinit(gpa);
 
     var first_err: []const u8 = "";

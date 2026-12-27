@@ -156,19 +156,29 @@ pub const Offered = struct {
             self.request.deinit(gpa);
         }
 
-        pub fn mergeFrom(self: *Timings, gpa: Allocator, other: *const Timings) void {
+        fn record(self: *Timings, gpa: Allocator, scheduled: Io.Timestamp, started: Io.Timestamp, done_ns: i96) void {
+            self.delay.record(gpa, @intCast(@max(0, scheduled.durationTo(started).toMicroseconds())));
+            self.request.record(gpa, @intCast(@max(0, started.durationTo(.{ .nanoseconds = done_ns }).toMicroseconds())));
+        }
+    };
+
+    pub const Aggregate = struct {
+        delay: common.LatencyAggregate = .{},
+        request: common.LatencyAggregate = .{},
+
+        pub fn deinit(self: *Aggregate, gpa: Allocator) void {
+            self.delay.deinit(gpa);
+            self.request.deinit(gpa);
+        }
+
+        pub fn mergeFrom(self: *Aggregate, gpa: Allocator, other: *Timings) void {
             self.delay.mergeFrom(gpa, &other.delay);
             self.request.mergeFrom(gpa, &other.request);
         }
 
-        pub fn complete(self: *const Timings, successes: u64) bool {
+        pub fn complete(self: *const Aggregate, successes: u64) bool {
             return !self.delay.lost_samples and !self.request.lost_samples and
                 self.delay.count == successes and self.request.count == successes;
-        }
-
-        fn record(self: *Timings, gpa: Allocator, scheduled: Io.Timestamp, started: Io.Timestamp, done_ns: i96) void {
-            self.delay.record(gpa, @intCast(@max(0, scheduled.durationTo(started).toMicroseconds())));
-            self.request.record(gpa, @intCast(@max(0, started.durationTo(.{ .nanoseconds = done_ns }).toMicroseconds())));
         }
     };
 };
@@ -199,7 +209,7 @@ test "rate diagnostics split each successful request before sampling percentiles
     timings.record(t.allocator, .{ .nanoseconds = 5000 }, .{ .nanoseconds = 5000 }, 14000);
     try t.expectEqualSlices(u64, &.{ 3, 0 }, timings.delay.samples.items);
     try t.expectEqualSlices(u64, &.{ 1, 9 }, timings.request.samples.items);
-    var merged: Offered.Timings = .{};
+    var merged: Offered.Aggregate = .{};
     defer merged.deinit(t.allocator);
     merged.mergeFrom(t.allocator, &timings);
     try t.expect(merged.complete(2));

@@ -134,6 +134,10 @@ The default is 8 clients, 2 seconds, HTTP 200, with reuse enabled.
 
 Counts, bytes, maxima and histogram buckets cover the whole phase.
 Percentiles use bounded per-client reservoir samples for long runs.
+The phase distribution weights each client's sample by its actual
+observation count. A client completing twice as many requests contributes
+twice as much weight even if both clients fill their reservoirs. When
+every observation fits, the percentiles are exact.
 The endpoint runner holds up to 250,000 samples per client and one million
 across clients for each latency metric. Keep comparisons on the same
 generator build. Time to first byte includes the first bytes of an interim

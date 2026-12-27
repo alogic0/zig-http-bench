@@ -104,7 +104,7 @@ CLI flags apply to a single run without a scenario file.
 
 | Scope | Fields |
 | --- | --- |
-| Global | `url`, `baseline`, `pid`, `baseline_pid`, `pairs`, `seed`, `order`, `cooldown_ms`, `max_time_wait`, `settle_timeout_ms` |
+| Global | `client_cpus`, `url`, `baseline`, `pid`, `baseline_pid`, `pairs`, `seed`, `order`, `cooldown_ms`, `max_time_wait`, `settle_timeout_ms` |
 | Request | `name`, `method`, `path`, `headers` as an array of strings, `body`, `keep_alive` |
 | Validation | `expect_status`, `expect_body`, `timeout_ms` |
 | Load | `clients`, `warmup_ms`, `duration_ms` or `requests`, `rate` |
@@ -170,6 +170,36 @@ uses default thresholds. Custom gates apply to the check command.
 | 3 | Regression |
 | 4 | Inconclusive comparison under `--strict` |
 
+### Historical regression report
+
+```sh
+"$bench" history first.ndjson second.ndjson latest.ndjson --html history.html
+```
+
+Pass two or more complete paired runs in chronological order. The offline
+report shows the original baselines, paired intervals and default verdicts
+for each file. Search for a workload or revision and select “Needs review”
+to follow regressions and inconclusive measurements. Runs retain independent
+baselines. Use `compare` first for single-target captures.
+
+### CPU placement and saturation
+
+`run` and `bench` accept `--client-cpus 0-3,8` on Linux. The JSON key for
+`run` is `client_cpus`. Managed fixtures also accept `--server-cpus 4-7`.
+Pick CPU IDs allowed by the caller's initial affinity, preferably with
+different physical cores for each group. Each unspecified mask inherits
+the original affinity. Only the benchmark and its own child processes
+are affected. The driver records both requested lists in managed phases.
+
+The `saturation` flags report CPU time at or above 95% of the available
+logical CPU time for phases at least 250 ms long. They also flag a sampled
+TIME_WAIT count at or above 90% of the kernel's `tcp_max_tw_buckets` limit.
+A high server CPU value is informational. High generator CPU or TCP pressure
+makes affected paired comparisons inconclusive even when all requests
+succeed. Use `check --strict` to fail on these conditions. A missing
+kernel reading cannot establish saturation. Affinity alone cannot
+account for cgroup quotas, other processes or contention between siblings.
+
 ## Managed fixtures
 
 `bench` and `soak` support the server-specific protocol extracted from
@@ -191,8 +221,37 @@ The fixture suite adds idle peers, mixed traffic, multipart, slow readers,
 streaming, overload, upgrade and recovery tests. Use `bench --help` and
 `soak --help` for the fixture flags. Fixture runs default to alternating
 order for historical compatibility. Their TIME_WAIT ceiling applies before
-each build, and their legacy phase counts cover IPv4 loopback traffic.
-The soak requires the fixture's metrics and upgrade endpoints.
+each build. Managed benchmark phases include IPv4 and IPv6 counts for the
+generator's network namespace. The soak requires the fixture's metrics
+and upgrade endpoints.
+
+For longer comparisons, use e.g. `--suite sweep --sweep-max 512 --pairs 8
+--order randomized --duration-ms 10000`. The sweep starts at 1, 8, 32,
+128 clients and optionally continues to 256 or 512. The default ends
+at 128. Timed sweeps honor the full requested duration outside quick
+mode. Workers start behind a shared gate and each phase retains at most
+one million latency samples per metric. Counts include every request.
+
+### Compare downloads
+
+```sh
+"$bench" bench --candidate-bin "$fixtures/fixture-server" \
+  --httpz-bin "$fixtures/fixture-httpz" --candidate-scheduler epoll \
+  --suite downloads --duration-ms 2000 --pairs 6 > downloads.ndjson
+"$bench" report downloads.ndjson --html downloads.html
+```
+
+`--suite downloads` automatically matches the source on both web fixtures.
+Use `--matched-downloads` with `--suite streaming` to include uploads too.
+At 64 KiB, 1 MiB and 16 MiB, separate cases exercise a prebuilt fixed
+buffer, a producer yielding 64 KiB memory slices and a real file. Two
+paced producers use fixed request counts at 64 KiB and 1 MiB. All builds
+receive the same path and byte checks. Each fixture uses its own framing
+for streams, including chunked replies from httpz. The client validates
+every payload byte and probes recovery. The `download` object records
+the source, path, byte count and duration or count. Matched runs require
+fixtures supporting these routes. The older `streaming` mode without this
+flag still compares a streaming reader with httpz's fixed memory body.
 
 ### Compare multipart uploads
 

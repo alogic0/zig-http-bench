@@ -115,11 +115,22 @@ document.querySelectorAll('.tools').forEach(function(tools) {
   function update() {
     const query = search.value.trim().toLowerCase();
     let shown = 0;
+    let group = null, total = 0;
     rows.forEach(function(row) {
-      row.hidden = (review.checked && row.dataset.review !== 'yes') || !row.textContent.toLowerCase().includes(query);
-      if (!row.hidden) shown++;
+      if (row.classList.contains('run')) {
+        group = row;
+        group.hidden = true;
+        return;
+      }
+      total++;
+      const text = row.textContent + ' ' + (group ? group.textContent : '');
+      row.hidden = (review.checked && row.dataset.review !== 'yes') || !text.toLowerCase().includes(query);
+      if (!row.hidden) {
+        if (group) group.hidden = false;
+        shown++;
+      }
     });
-    count.textContent = shown + ' of ' + rows.length;
+    count.textContent = shown + ' of ' + total;
   }
   tools.addEventListener('input', update);
   tools.hidden = false;

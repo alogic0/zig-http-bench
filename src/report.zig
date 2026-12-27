@@ -2,6 +2,8 @@
 //! A failed or truncated run stays inspectable, even when it cannot pass a gate.
 const std = @import("std");
 const common = @import("common.zig");
+const downloads = @import("download.zig");
+const host = @import("host.zig");
 const uploads = @import("upload.zig");
 const Io = std.Io;
 const Writer = Io.Writer;
@@ -76,6 +78,10 @@ const Phase = struct {
     errors_by_stage: common.ErrorsByStage = .{},
     streaming: bool = false,
     upload: ?uploads.Metadata = null,
+    download: ?downloads.Metadata = null,
+    saturation: host.Saturation = .{},
+    client_cpus: ?Text = null,
+    server_cpus: ?Text = null,
     bytes: ?u64 = null,
     cpu_us_per_gib: ?f64 = null,
 
@@ -87,6 +93,9 @@ const Phase = struct {
 
     fn healthy(p: Phase) bool {
         if (!p.ok or p.errors() != 0) return false;
+        if (p.download) |meta| {
+            if (p.upload != null or !meta.valid(p.workload, p.clients, p.successes, p.bytes)) return false;
+        }
         if (p.upload) |meta| {
             if (meta.matched and (meta.corruption_rejected != true or !eq(meta.path, "/stream-upload"))) return false;
             if ((p.bytes orelse return false) != @as(u128, meta.body_bytes) * p.successes) return false;
@@ -126,6 +135,8 @@ const Summary = struct {
     notes: Text = "",
     order_sensitive: bool = false,
     matched_uploads: bool = false,
+    matched_downloads: bool = false,
+    host_limited: bool = false,
 };
 
 const Cycle = struct {
@@ -222,7 +233,20 @@ fn validRatio(metric: Ratio) bool {
         metric.ci95_low <= metric.ratio_median and metric.ratio_median <= metric.ci95_high;
 }
 
+const Transfer = struct {
+    clients: usize,
+    duration_ms: ?u64,
+    requests_per_client: ?usize,
+
+    fn from(p: Phase) ?Transfer {
+        if (p.download) |m| return .{ .clients = p.clients, .duration_ms = m.duration_ms, .requests_per_client = m.requests_per_client };
+        if (p.upload) |m| if (m.matched) return .{ .clients = p.clients, .duration_ms = m.duration_ms, .requests_per_client = m.requests_per_client };
+        return null;
+    }
+};
+
 const Series = struct {
+    transfer: ?Transfer = null,
     ids: std.AutoHashMapUnmanaged(usize, void) = .empty,
     failed: bool = false,
     covered: bool = false,
@@ -230,6 +254,8 @@ const Series = struct {
     highest: usize = 0,
     expected: ?usize = null,
     matched_uploads: bool = false,
+    matched_downloads: bool = false,
+    host_limited: bool = false,
 
     fn complete(s: Series, expected: usize) bool {
         return !s.duplicate and s.ids.count() == expected and s.highest < expected and
@@ -266,6 +292,7 @@ const Data = struct {
             !number(p.elapsed_ms) or !number(p.cpu_us_per_req orelse 0) or !number(p.cpu_us_per_gib orelse 0)) return error.InvalidRecord;
         if (d.phases.items.len > 0) {
             const first = d.phases.items[0];
+            if (!eq(first.client_cpus orelse "", p.client_cpus orelse "") or !eq(first.server_cpus orelse "", p.server_cpus orelse "")) return error.InvalidRecord;
             if (first.paired != p.paired or first.scenario_count != p.scenario_count or
                 first.pairs_total != p.pairs_total) return error.InvalidRecord;
         }
@@ -275,8 +302,11 @@ const Data = struct {
         if (eq(p.phase, "warmup")) return;
         const entry = try d.series.getOrPut(a, try key(a, p.build, p.workload, p.phase));
         const matched = p.upload != null and p.upload.?.matched;
-        if (!entry.found_existing) entry.value_ptr.* = .{ .expected = p.pairs_total, .matched_uploads = matched };
+        if (!entry.found_existing) entry.value_ptr.* = .{ .transfer = Transfer.from(p), .expected = p.pairs_total, .matched_uploads = matched, .matched_downloads = p.download != null };
         const s = entry.value_ptr;
+        if (!std.meta.eql(s.transfer, Transfer.from(p))) d.gap = "Inconsistent transfer settings";
+        if (s.matched_downloads != (p.download != null)) d.gap = "Mixed download validation modes";
+        s.host_limited = s.host_limited or p.saturation.limited();
         if (s.matched_uploads != matched) d.gap = "Mixed upload validation modes";
         if ((try s.ids.getOrPut(a, p.paired_run_id)).found_existing) s.duplicate = true;
         s.failed = s.failed or !p.healthy();
@@ -336,6 +366,12 @@ const Data = struct {
             row.reason = "Mismatched upload validation";
             return .incomplete;
         }
+        if ((base != null and base.?.matched_downloads != s.matched_downloads) or
+            (cand != null and cand.?.matched_downloads != s.matched_downloads))
+        {
+            row.reason = "Mismatched download sources";
+            return .incomplete;
+        }
         // The fixture omits the larger streaming uploads for targets without
         // streaming support, but emits a summary for every workload key.
         const missing_legacy_upload = base == null and cand != null and s.valid_pairs == 0 and
@@ -349,7 +385,15 @@ const Data = struct {
             row.reason = "Missing or duplicate pairs";
             return .incomplete;
         }
+        if (!std.meta.eql(base.?.transfer, cand.?.transfer)) {
+            row.reason = "Mismatched transfer settings";
+            return .incomplete;
+        }
         if (eq(s.baseline_build, s.candidate_build)) return .observed;
+        if (s.host_limited or base.?.host_limited or cand.?.host_limited) {
+            row.reason = "Generator CPU or TIME_WAIT near capacity";
+            return .inconclusive;
+        }
         if (s.order_sensitive) {
             row.reason = "Run order affects results";
             return .inconclusive;
@@ -560,7 +604,18 @@ fn workloadCell(w: *Writer, name: Text, phase: Text, target: Text) !void {
     try escape(w, target);
 }
 
-fn renderComparisons(w: *Writer, d: *const Data) !void {
+fn placementLabel(w: *Writer, p: Phase) !void {
+    if (p.client_cpus) |list| {
+        try w.writeAll(" · Client CPUs ");
+        try escape(w, list);
+    }
+    if (p.server_cpus) |list| {
+        try w.writeAll(" · Server CPUs ");
+        try escape(w, list);
+    }
+}
+
+fn comparisonHeader(w: *Writer) !void {
     try w.writeAll(
         \\<section><div class="bar"><div><h2>Paired comparisons</h2>
         \\<p>Candidate divided by baseline. Dots mark median ratios and bars show 95% intervals.
@@ -570,6 +625,8 @@ fn renderComparisons(w: *Writer, d: *const Data) !void {
         \\<div class="table" tabindex="0" role="region" aria-label="Paired performance results">
         \\<table><thead><tr><th>Workload</th><th>Pairs</th><th>Requests/s ↑</th><th>p99 · µs ↓</th><th>CPU · µs/req ↓</th><th>Verdict</th></tr></thead><tbody>
     );
+}
+fn comparisonRows(w: *Writer, d: *const Data) !void {
     for (d.comparisons.items) |row| {
         const s = row.data;
         if (eq(s.baseline_build, s.candidate_build) or row.verdict == .observed) continue;
@@ -580,13 +637,14 @@ fn renderComparisons(w: *Writer, d: *const Data) !void {
         try workloadCell(w, s.workload, s.phase, s.baseline_build);
         try w.writeAll(" → ");
         try escape(w, s.candidate_build);
+        if (s.matched_downloads) try w.writeAll(" · matched downloads");
         if (s.matched_uploads) try w.writeAll(" · matched uploads");
         try w.print("</small></th><td>{d} / {d}</td>", .{ s.valid_pairs, s.pairs_total });
         if (row.verdict == .unsupported or row.verdict == .incomplete or row.verdict == .failed) {
             try w.writeAll("<td colspan='3'>No reliable comparison</td>");
         } else {
-            try plot(w, s.rps, (Limits{}).rps, true, s.order_sensitive);
-            try plot(w, s.p99_us, (Limits{}).p99, false, s.order_sensitive);
+            try plot(w, s.rps, (Limits{}).rps, true, s.order_sensitive or s.host_limited);
+            try plot(w, s.p99_us, (Limits{}).p99, false, s.order_sensitive or s.host_limited);
             try plot(w, s.cpu_us_per_req orelse .{}, null, false, false);
         }
         try w.writeAll("<td>");
@@ -594,10 +652,12 @@ fn renderComparisons(w: *Writer, d: *const Data) !void {
         if (row.reason.len > 0) try w.print("<small class='warn'>{s}</small>", .{row.reason});
         try w.writeAll("</td></tr>");
     }
+}
+fn comparisonEnd(w: *Writer) !void {
     try w.writeAll(
         \\</tbody></table></div><div class="note">Absolute medians appear below each chart, baseline → candidate.
         \\A pass requires the throughput interval at or above 0.95× and the p99 interval at or below 1.10×.
-        \\CPU is informational. One pair, a threshold-crossing interval or a run-order effect leaves a result inconclusive.
+        \\CPU is informational. One pair, a threshold-crossing interval, generator saturation or a run-order effect leaves a result inconclusive.
         \\A dash means no measurement was available.</div></section>
     );
 }
@@ -627,6 +687,9 @@ fn renderPhases(w: *Writer, d: *const Data, collapse: bool) !void {
             try escape(w, p.scheduler);
         }
         if (p.offered_rps != 0) try w.print(" · {d} req/s offered", .{p.offered_rps});
+        if (p.download) |meta| {
+            try w.print(" · matched download · {d} KiB", .{meta.payload_bytes / 1024});
+        }
         if (p.upload) |meta| {
             if (meta.matched) try w.writeAll(" · matched upload");
             try w.print(" · {d} KiB file", .{meta.file_bytes / 1024});
@@ -645,7 +708,7 @@ fn renderPhases(w: *Writer, d: *const Data, collapse: bool) !void {
             try meter(w, @floatFromInt(p.latency_us.p99), @floatFromInt(d.max_p99), true);
             try w.writeAll("</td>");
             if (p.cpu_us_per_req) |cpu| try w.print("<td>{d:.2}", .{cpu}) else try w.writeAll("<td>—");
-            if (p.upload != null and p.cpu_us_per_gib != null) try w.print("<small>{d:.0} µs/GiB</small>", .{p.cpu_us_per_gib.?});
+            if ((p.upload != null or p.download != null) and p.cpu_us_per_gib != null) try w.print("<small>{d:.0} µs/GiB</small>", .{p.cpu_us_per_gib.?});
             if (p.client_cpu_us) |cpu| try w.print("<small>Client {d:.2} ms</small>", .{@as(f64, @floatFromInt(cpu)) / 1000});
             try w.writeAll("</td>");
         }
@@ -656,6 +719,9 @@ fn renderPhases(w: *Writer, d: *const Data, collapse: bool) !void {
         if (p.time_wait) |after| try w.print("{d}", .{after}) else try w.writeAll("—");
         try w.writeAll("</td><td>");
         try pill(w, if (p.healthy()) .pass else .failed);
+        if (p.saturation.client_cpu) try w.writeAll("<small class='warn'>Generator CPU near capacity</small>");
+        if (p.saturation.server_cpu) try w.writeAll("<small>Server CPU near capacity</small>");
+        if (p.saturation.time_wait) try w.writeAll("<small class='warn'>TIME_WAIT near capacity</small>");
         inline for (@typeInfo(common.ErrorsByStage).@"struct".field_names) |stage| {
             const errors = @field(p.errors_by_stage, stage);
             if (errors > 0) try w.print("<small>{s} · {d}</small>", .{ stage, errors });
@@ -698,14 +764,14 @@ fn renderSoak(w: *Writer, d: *const Data) !void {
     try w.writeAll("</tbody></table></div></section>");
 }
 
+const template = @embedFile("report.html");
+const marker = "<!--content-->";
+const split = blk: {
+    @setEvalBranchQuota(100_000);
+    break :blk std.mem.indexOf(u8, template, marker).?;
+};
 fn render(w: *Writer, d: *const Data) !void {
-    const page = @embedFile("report.html");
-    const marker = "<!--content-->";
-    const split = comptime blk: {
-        @setEvalBranchQuota(100_000);
-        break :blk std.mem.indexOf(u8, page, marker).?;
-    };
-    try w.writeAll(page[0..split]);
+    try w.writeAll(template[0..split]);
     const comparison = d.pairedRun();
     const has_phases = d.phases.items.len != 0;
     const has_soak = d.soak != null or d.cycles.items.len > 0;
@@ -724,6 +790,7 @@ fn render(w: *Writer, d: *const Data) !void {
         try escape(w, revision);
     }
     if (has_phases) {
+        try placementLabel(w, d.phases.items[0]);
         if (d.phases.items[0].seed) |seed| try w.print(" · Seed {d}", .{seed});
     } else if (d.soak) |s| {
         if (s.scheduler.len > 0) {
@@ -755,10 +822,56 @@ fn render(w: *Writer, d: *const Data) !void {
         try stat(w, "Failed cycles", d.failed_cycles, if (d.failed_cycles == 0) "pass" else "failed");
     }
     try w.writeAll("</dl>");
-    if (comparison and d.comparisons.items.len != 0) try renderComparisons(w, d);
+    if (comparison and d.comparisons.items.len != 0) {
+        try comparisonHeader(w);
+        try comparisonRows(w, d);
+        try comparisonEnd(w);
+    }
     if (has_soak) try renderSoak(w, d);
     if (has_phases) try renderPhases(w, d, comparison and d.gap == null and d.failed_phases == 0);
-    try w.writeAll(page[split + marker.len ..]);
+    try w.writeAll(template[split + marker.len ..]);
+}
+
+/// Keep each run's own pairs and verdict. Files may use different builds,
+/// workloads, sample counts or clock settings and cannot be pooled.
+pub fn history(io: Io, gpa: Allocator, args: []const Text) !void {
+    if (args.len < 4 or !eq(args[args.len - 2], "--html")) return error.InvalidArgument;
+    const destination = args[args.len - 1];
+    const cwd = Io.Dir.cwd();
+    var output = try cwd.createFileAtomic(io, destination, .{ .replace = true });
+    defer output.deinit(io);
+    var buf: [16384]u8 = undefined;
+    var writer = output.file.writerStreaming(io, &buf);
+    const w = &writer.interface;
+    try w.writeAll(template[0..split]);
+    try w.writeAll("<div class='eyebrow'>Benchmark results</div><h1>Regression history</h1><p>Runs appear in input order. Verdicts use each run’s own baseline. Filter by workload to follow it across revisions.</p>");
+    try comparisonHeader(w);
+    for (args[0 .. args.len - 2], 1..) |path, i| {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const source = try cwd.realPathFileAlloc(io, path, a);
+        if (cwd.realPathFileAlloc(io, destination, a)) |existing| {
+            if (eq(source, existing)) return error.InvalidArgument;
+        } else |err| if (err != error.FileNotFound) return err;
+        const d = try read(io, a, path, .{});
+        if (d.invalid_line != 0 or d.gap != null) return error.InvalidRecord;
+        if (!d.pairedRun() or d.comparisons.items.len == 0) return error.MissingPairs;
+        const first = d.phases.items[0];
+        try w.print("<tr class='run'><th colspan='6' scope='rowgroup'>{d} · ", .{i});
+        try escape(w, std.fs.path.basename(path));
+        try w.writeAll(" · ");
+        try pill(w, d.verdict());
+        try w.print("<small>{d} regressions · {d} inconclusive · {d} failed phases · ", .{ d.regressions, d.uncertain, d.failed_phases });
+        try escape(w, first.revision);
+        try placementLabel(w, first);
+        try w.writeAll("</small></th></tr>");
+        try comparisonRows(w, &d);
+    }
+    try comparisonEnd(w);
+    try w.writeAll(template[split + marker.len ..]);
+    try w.flush();
+    try output.replace(io);
 }
 
 pub fn run(io: Io, gpa: Allocator, args: []const Text) !void {
@@ -836,6 +949,30 @@ fn fixture(a: Allocator, summary: ?Summary) !Text {
     }
     if (summary) |s| try record(&input.writer, s);
     return input.written();
+}
+
+test "generator saturation overrides clean ratios and transfers require identical settings" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = good_summary;
+    s.host_limited = true;
+    const limited = try Data.analyze(a, try fixture(a, s), .{});
+    try t.expectError(error.Inconclusive, limited.enforce(true));
+    const c = downloads.cases[0];
+    var p = good_phase;
+    p.workload = c.name;
+    p.download = .{ .path = c.path, .source = c.source, .payload_bytes = c.len, .duration_ms = 1000, .requests_per_client = null };
+    p.bytes = c.len * p.successes;
+    p.clients = 4;
+    var d: Data = .{};
+    try d.addPhase(a, p);
+    p.paired_run_id = 1;
+    p.download.?.duration_ms = 2000;
+    try d.addPhase(a, p);
+    try t.expect(d.gap != null);
+    p.client_cpus = "2";
+    try t.expectError(error.InvalidRecord, d.addPhase(a, p));
 }
 
 test "paired gates use confidence bounds, custom limits and optional CPU" {

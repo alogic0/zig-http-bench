@@ -337,12 +337,12 @@ pub const ManagedServer = struct {
         expected_port: ?u16,
         wait_stable_threads: bool,
     ) !ManagedServer {
-        var child = try std.process.spawn(io, .{
-            .argv = argv,
-            .stdin = .ignore,
-            .stdout = .ignore,
-            .stderr = .pipe,
-        });
+        return spawnPlaced(io, gpa, argv, expected_port, wait_stable_threads, null);
+    }
+
+    pub fn spawnPlaced(io: Io, gpa: Allocator, argv: []const []const u8, expected_port: ?u16, wait_stable_threads: bool, placement: ?*const @import("host.zig").Placement) !ManagedServer {
+        const opts = std.process.SpawnOptions{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .pipe };
+        var child = if (placement) |p| try p.spawn(io, opts) else try std.process.spawn(io, opts);
         errdefer child.kill(io);
 
         const pid = child.id orelse return error.MissingChildPid;

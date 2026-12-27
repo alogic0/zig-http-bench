@@ -6,6 +6,7 @@ const common = @import("common.zig");
 const transport = @import("endpoint.zig");
 const load = @import("worker.zig");
 const input = @import("scenario.zig");
+const host = @import("host.zig");
 const order = @import("order.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -74,6 +75,9 @@ pub const Phase = struct {
     peak_rss_kib: ?u64 = null,
     threads: ?usize = null,
     fds: ?usize = null,
+    client_cpus: ?Text = null,
+    time_wait_limit: ?usize = null,
+    saturation: host.Saturation = .{},
     time_wait_before: ?usize,
     time_wait: ?usize = null,
     ok: bool = false,
@@ -83,6 +87,8 @@ const Run = struct {
     io: Io,
     gpa: Allocator,
     cfg: *const input.Config,
+    client_count: usize,
+    tw_limit: ?usize,
     out: common.NdjsonStdout,
 
     fn phase(self: *Run, d: Destination, s: input.Scenario, headers: Text, id: usize, position: usize, warmup: bool) !Phase {
@@ -110,6 +116,8 @@ const Run = struct {
             .request_bytes = headers.len + (if (s.body) |body| body.len else 0),
             .offered_rps = s.rate,
             .scheduled_requests = scheduled,
+            .client_cpus = self.cfg.client_cpus,
+            .time_wait_limit = self.tw_limit,
             .time_wait_before = try order.settle(io, self.cfg.max_time_wait, self.cfg.settle_timeout_ms),
         };
         const before = if (d.pid) |pid| common.readProcStat(io, gpa, pid) else common.ProcStat{};
@@ -210,6 +218,8 @@ const Run = struct {
             p.fds = after.fds;
         }
         p.ok = p.successes > 0 and p.errors_by_stage.total() == 0 and (scheduled == 0 or scheduled == p.successes) and (d.pid == null or after.alive) and !lat.lost_samples and !ttfb.lost_samples;
+        p.saturation = host.Saturation.detect(p, self.tw_limit, self.client_count, 0);
+        if (!warmup and p.saturation.limited()) common.logStderr(io, "[warn] {s}/{s} generator CPU or TIME_WAIT near capacity\n", .{ d.label, s.name });
         try self.out.write(gpa, p);
         common.logStderr(io, "{s}  {s}  {s}  {d}/{d} successful  {d:.1} req/s  p99 {d} us  {s} {s}\n", .{ d.label, s.name, p.phase, p.successes, if (scheduled > 0) scheduled else p.attempts, p.rps, p.latency_us.p99, if (p.ok) "ok" else "FAILED", detail });
         return p;
@@ -218,6 +228,7 @@ const Run = struct {
 
 pub const Sample = struct {
     ok: bool,
+    host_limited: bool = false,
     position: usize,
     rps: f64,
     p99: f64,
@@ -227,7 +238,7 @@ pub const Sample = struct {
     threads: ?f64,
 
     pub fn from(p: Phase) Sample {
-        return .{ .ok = p.ok, .position = p.order_index, .rps = p.rps, .p99 = @floatFromInt(p.latency_us.p99), .ttfb = @floatFromInt(p.ttfb_p99_us), .cpu = p.cpu_us_per_req, .rss = if (p.rss_kib) |v| @floatFromInt(v) else null, .threads = if (p.threads) |v| @floatFromInt(v) else null };
+        return .{ .ok = p.ok, .host_limited = p.saturation.limited(), .position = p.order_index, .rps = p.rps, .p99 = @floatFromInt(p.latency_us.p99), .ttfb = @floatFromInt(p.ttfb_p99_us), .cpu = p.cpu_us_per_req, .rss = if (p.rss_kib) |v| @floatFromInt(v) else null, .threads = if (p.threads) |v| @floatFromInt(v) else null };
     }
 };
 
@@ -254,6 +265,7 @@ pub const Summary = struct {
     rss_kib: common.RatioStats = .{},
     threads: common.RatioStats = .{},
     order_effect: order.Effect = .{},
+    host_limited: bool = false,
     order_sensitive: bool = false,
     inconclusive: bool = false,
     notes: Text = "ok",
@@ -264,6 +276,7 @@ pub fn summarize(gpa: Allocator, pairs: []const Pair, name: Text, seed: u64) !Su
     var observed: std.ArrayList(order.Observation) = .empty;
     defer observed.deinit(gpa);
     for (pairs) |p| {
+        if (p[0].host_limited or p[1].host_limited) result.host_limited = true;
         if (!p[0].ok) result.baseline_failures += 1;
         if (!p[1].ok) result.candidate_failures += 1;
         if (!p[0].ok or !p[1].ok) continue;
@@ -289,8 +302,8 @@ pub fn summarize(gpa: Allocator, pairs: []const Pair, name: Text, seed: u64) !Su
         const threshold: f64 = if (i == 0) 0.95 else if (i == 1 or i == 2) 1.10 else 1.0;
         @field(result, metric) = common.computePairedRatioStats(gpa, base[0..count], cand[0..count], threshold, seed ^ i);
     }
-    result.inconclusive = result.valid_pairs != pairs.len or result.order_sensitive or result.rps.inconclusive or result.p99_us.inconclusive;
-    result.notes = if (result.valid_pairs != pairs.len) "failed_pairs" else if (result.order_sensitive) "order_sensitive" else if (result.valid_pairs < 2) "single_pair_ci_inconclusive" else if (result.inconclusive) "ci_straddles_target" else "ok";
+    result.inconclusive = result.valid_pairs != pairs.len or result.host_limited or result.order_sensitive or result.rps.inconclusive or result.p99_us.inconclusive;
+    result.notes = if (result.valid_pairs != pairs.len) "failed_pairs" else if (result.host_limited) "host_limited" else if (result.order_sensitive) "order_sensitive" else if (result.valid_pairs < 2) "single_pair_ci_inconclusive" else if (result.inconclusive) "ci_straddles_target" else "ok";
     return result;
 }
 
@@ -298,7 +311,9 @@ pub fn run(io: Io, gpa: Allocator, cfg: input.Config) !void {
     var storage = std.heap.ArenaAllocator.init(gpa);
     defer storage.deinit();
     const arena = storage.allocator();
-    var runner = Run{ .io = io, .gpa = gpa, .cfg = &cfg, .out = .{ .io = io } };
+    const placement = try host.Placement.init(cfg.client_cpus, null);
+    defer placement.restore();
+    var runner = Run{ .client_count = placement.client_count, .tw_limit = host.timeWaitLimit(io), .io = io, .gpa = gpa, .cfg = &cfg, .out = .{ .io = io } };
     const paired = cfg.baseline != null;
     const n: usize = if (paired) 2 else 1;
     var targets: [2]Destination = undefined;

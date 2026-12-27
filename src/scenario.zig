@@ -16,6 +16,7 @@ pub const help =
     \\  --pid N                   Collect statistics for this local server PID
     \\  --baseline-pid N          Collect statistics for the local baseline PID
     \\  --pairs N                 Repetitions, default 1 alone or 6 with a baseline
+    \\  --client-cpus LIST        Linux CPU list for the load generator, e.g. 0-3,8
     \\  --order MODE              randomized (default) or alternating
     \\  --seed N                  Decimal or hex seed, default 0x20261226
     \\  --cooldown-ms N           Delay between runs, default 0
@@ -57,6 +58,7 @@ pub const Config = struct {
     pairs: usize = 1,
     order: Order = .randomized,
     cooldown_ms: u32 = 0,
+    client_cpus: ?Text = null,
     max_time_wait: ?usize = null,
     settle_timeout_ms: u32 = 60_000,
     scenarios: []const Scenario,
@@ -184,6 +186,7 @@ const Document = struct {
     pairs: ?usize = null,
     order: ?Text = null,
     cooldown_ms: ?u32 = null,
+    client_cpus: ?Text = null,
     max_time_wait: ?usize = null,
     settle_timeout_ms: ?u32 = null,
     scenarios: List(Input) = .{},
@@ -199,6 +202,7 @@ const Flag = enum {
     order,
     seed,
     @"cooldown-ms",
+    @"client-cpus",
     @"max-time-wait",
     @"settle-timeout-ms",
     name,
@@ -286,6 +290,7 @@ pub fn parse(io: Io, arena: Allocator, args: []const Text) !Config {
             .order => cli.order = value,
             .seed => cli.seed = try parseSeed(value),
             .@"cooldown-ms" => cli.cooldown_ms = try number(u32, value, error.InvalidCooldown),
+            .@"client-cpus" => cli.client_cpus = value,
             .@"max-time-wait" => cli.max_time_wait = try number(usize, value, error.InvalidMaxTimeWait),
             .@"settle-timeout-ms" => cli.settle_timeout_ms = try number(u32, value, error.InvalidSettleTimeout),
             else => {
@@ -353,6 +358,7 @@ pub fn parse(io: Io, arena: Allocator, args: []const Text) !Config {
         .pairs = pairs,
         .order = order,
         .cooldown_ms = cooldown_ms,
+        .client_cpus = cli.client_cpus orelse document.client_cpus,
         .max_time_wait = cli.max_time_wait orelse document.max_time_wait,
         .settle_timeout_ms = settle_ms,
         .scenarios = scenarios,

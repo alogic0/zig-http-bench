@@ -5,12 +5,14 @@ const common = @import("common.zig");
 
 test {
     _ = @import("runner.zig");
+    _ = @import("host.zig");
     _ = @import("worker.zig");
     _ = @import("order.zig");
     _ = @import("endpoint.zig");
     _ = @import("scenario.zig");
     _ = @import("report.zig");
     _ = @import("upload.zig");
+    _ = @import("download.zig");
 }
 
 test "the bounded latency reservoir covers early and late samples" {
@@ -60,6 +62,14 @@ test "matched fixture failures retain all three sizes and cannot pass check" {
     const a = storage.allocator();
     const cli = try Io.Dir.cwd().realPathFileAlloc(t.io, @import("bins").cli, a);
     _ = try invoke(a, tmp.dir, &.{ cli, "bench", "--suite", "core", "--matched-uploads" }, 2);
+    _ = try invoke(a, tmp.dir, &.{ cli, "bench", "--suite", "core", "--matched-downloads" }, 2);
+    _ = try invoke(a, tmp.dir, &.{ cli, "bench", "--suite", "downloads", "--candidate-mode", "exchange" }, 2);
+    _ = try invoke(a, tmp.dir, &.{ cli, "bench", "--sweep-max", "513" }, 2);
+    _ = try invoke(a, tmp.dir, &.{ cli, "bench", "--candidate-bin", "./missing", "--client-cpus", "0--1" }, 2);
+    const downloads = try invoke(a, tmp.dir, &.{ cli, "bench", "--candidate-bin", "./missing", "--quick", "--suite", "downloads" }, 1);
+    try t.expectEqual(@import("download.zig").cases.len, std.mem.count(u8, downloads, "\"record_type\":\"phase\""));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "failed-downloads.ndjson", .data = downloads });
+    _ = try invoke(a, tmp.dir, &.{ cli, "check", "failed-downloads.ndjson" }, 1);
     const data = try invoke(a, tmp.dir, &.{
         cli,               "bench",            "--suite",     "uploads",         "--matched-uploads", "--quick", "--duration-ms", "25",
         "--candidate-bin", "./missing-server", "--httpz-bin", "./missing-httpz",
@@ -129,6 +139,14 @@ test "CLI exercises real sockets, request pacing, reports, failure exits and pri
     try t.expect(std.mem.indexOf(u8, combined, "saved_runs") != null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "comparison.ndjson", .data = combined });
     _ = try invoke(a, tmp.dir, &.{ cli, "check", "comparison.ndjson", "--strict" }, 4);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "second<&>.ndjson", .data = combined });
+    _ = try invoke(a, tmp.dir, &.{ cli, "history", "results.ndjson", "second<&>.ndjson", "--html", "history.html" }, 0);
+    const history = try tmp.dir.readFileAlloc(t.io, "history.html", a, .limited(2 * 1024 * 1024));
+    try t.expect(std.mem.indexOf(u8, history, "second&lt;&amp;&gt;.ndjson") != null);
+    try t.expect(std.mem.count(u8, history, "class='run'") == 2);
+    _ = try invoke(a, tmp.dir, &.{ cli, "history", "results.ndjson", "comparison.ndjson", "--html", "results.ndjson" }, 2);
+    try t.expectEqualStrings(result, try tmp.dir.readFileAlloc(t.io, "results.ndjson", a, .limited(2 * 1024 * 1024)));
+    _ = try invoke(a, tmp.dir, &.{ cli, "history", "results.ndjson", "fresh.ndjson", "--html", "history.html" }, 1);
     _ = try invoke(a, tmp.dir, &.{ cli, "compare", "results.ndjson", "fresh.ndjson" }, 1);
     const bad = try invoke(a, tmp.dir, &.{ cli, "run", "--url", url, "--clients", "1", "--requests", "1", "--expect-status", "200" }, 1);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "failed.ndjson", .data = bad });

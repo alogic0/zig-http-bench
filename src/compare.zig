@@ -12,7 +12,7 @@ fn eq(a: Text, b: Text) bool {
 }
 
 fn compatible(a: Phase, b: Phase) bool {
-    return eq(a.workload, b.workload) and eq(a.method, b.method) and eq(a.phase, b.phase) and a.seed == b.seed and a.clients == b.clients and a.duration_ms == b.duration_ms and a.keep_alive == b.keep_alive and a.expect_status == b.expect_status and a.timeout_ms == b.timeout_ms and a.offered_rps == b.offered_rps and a.scheduled_requests == b.scheduled_requests and a.paired_run_id == b.paired_run_id and a.pairs_total == b.pairs_total and a.scenario_count == b.scenario_count;
+    return eq(a.client_cpus orelse "", b.client_cpus orelse "") and eq(a.workload, b.workload) and eq(a.method, b.method) and eq(a.phase, b.phase) and a.seed == b.seed and a.clients == b.clients and a.duration_ms == b.duration_ms and a.keep_alive == b.keep_alive and a.expect_status == b.expect_status and a.timeout_ms == b.timeout_ms and a.offered_rps == b.offered_rps and a.scheduled_requests == b.scheduled_requests and a.paired_run_id == b.paired_run_id and a.pairs_total == b.pairs_total and a.scenario_count == b.scenario_count;
 }
 
 fn parse(a: Allocator, data: Text) ![]Phase {

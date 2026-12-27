@@ -10,6 +10,7 @@ const help =
     \\
     \\  run      --url http://HOST[:PORT][/PATH] [--baseline URL] [--scenario FILE]
     \\  compare  BEFORE.ndjson AFTER.ndjson
+    \\  history  FIRST.ndjson SECOND.ndjson [...] --html HISTORY.html
     \\  report   RESULTS.ndjson --html REPORT.html
     \\  check    RESULTS.ndjson [--strict] [--min-rps-ratio N] [--max-p99-ratio N]
     \\  bench    --candidate-bin FIXTURE [--baseline-bin FIXTURE] [--httpz-bin FIXTURE]
@@ -40,6 +41,11 @@ fn commandHelp(cmd: Text) !Text {
     \\Single-target runs are checked for correctness. Paired runs use 95% intervals.
     \\
     ;
+    if (eq(cmd, "history")) return
+    \\zig-http-bench history FIRST.ndjson SECOND.ndjson [...] --html HISTORY.html
+    \\Show paired regressions in input order, with each file's baseline and revision.
+    \\
+    ;
     if (eq(cmd, "report")) return
     \\zig-http-bench report RESULTS.ndjson --html REPORT.html
     \\Create a self-contained offline HTML report from a run, bench or soak file.
@@ -48,7 +54,10 @@ fn commandHelp(cmd: Text) !Text {
     if (eq(cmd, "bench")) return
     \\zig-http-bench bench --candidate-bin FIXTURE [options]
     \\  --baseline-bin FIXTURE  --httpz-bin FIXTURE  --revision LABEL
-    \\  --suite core,idle,sweep,mixed,offered,edge,streaming,uploads
+    \\  --suite core,idle,sweep,mixed,offered,edge,streaming,uploads,downloads
+    \\  --sweep-max 128|256|512  --client-cpus LIST  --server-cpus LIST
+    \\  --matched-downloads Compare fixed, streamed, file and slow downloads (web mode)
+    \\                      Automatic with --suite downloads, optional with streaming
     \\  --quick  --full  --sustained-churn  --pairs N  --duration-ms N
     \\  --order alternating|randomized  --seed N  --cooldown-ms N
     \\  --max-time-wait N  --settle-timeout-ms N
@@ -104,6 +113,7 @@ fn dispatch(init: std.process.Init) !void {
         return runner.run(io, init.gpa, cfg);
     }
     if (eq(cmd, "compare")) return @import("compare.zig").run(io, init.gpa, args);
+    if (eq(cmd, "history")) return report.history(io, init.gpa, args);
     if (eq(cmd, "report")) return report.run(io, init.gpa, args);
     if (eq(cmd, "check")) return report.check(io, init.gpa, args);
     if (eq(cmd, "bench")) return @import("bench_driver.zig").run(init, true);

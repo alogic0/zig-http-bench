@@ -17,7 +17,61 @@ pub const WorkloadSpec = struct {
     remote: ?endpoint.Endpoint = null,
     status: u16 = 200,
     is_head: bool = false,
+    /// Four checked keep-alive requests in the order given by Traffic.Kind.
+    traffic: ?*const [4]WorkloadSpec = null,
 };
+
+pub const Traffic = struct {
+    json: u64 = 0,
+    echo: u64 = 0,
+    multipart: u64 = 0,
+    download: u64 = 0,
+
+    pub const Kind = enum { json, echo, multipart, download };
+
+    pub fn kind(worker: usize, index: usize) Kind {
+        // Offset clients so the larger requests do not all arrive together.
+        return switch ((worker * 7 +% index) % 20) {
+            1, 6, 11, 16 => .echo,
+            4 => .multipart,
+            14 => .download,
+            else => .json,
+        };
+    }
+
+    pub fn record(self: *Traffic, k: Kind) void {
+        switch (k) {
+            inline else => |key| @field(self, @tagName(key)) += 1,
+        }
+    }
+
+    pub fn add(self: *Traffic, other: Traffic) void {
+        inline for (@typeInfo(Traffic).@"struct".field_names) |field| @field(self, field) += @field(other, field);
+    }
+
+    pub fn complete(self: Traffic, successes: u64) bool {
+        var total: u128 = 0;
+        inline for (@typeInfo(Traffic).@"struct".field_names) |field| {
+            if (@field(self, field) == 0) return false;
+            total += @field(self, field);
+        }
+        return total == successes;
+    }
+};
+
+test "mixed traffic has a fixed route distribution per connection" {
+    var all: Traffic = .{};
+    for (0..8) |i| {
+        var counts: Traffic = .{};
+        for (0..20) |j| counts.record(Traffic.kind(i, j));
+        try std.testing.expectEqual(Traffic{ .json = 14, .echo = 4, .multipart = 1, .download = 1 }, counts);
+        all.add(counts);
+    }
+    try std.testing.expect(all.complete(160));
+    try std.testing.expect(!all.complete(159));
+    all.echo = 0;
+    try std.testing.expect(!all.complete(128));
+}
 
 // Arrival i belongs to client i % clients. Compute its time directly to avoid
 // accumulating rounding error at rates that do not divide one second.
@@ -70,6 +124,7 @@ pub const WorkerConfig = struct {
 
     // outputs
     successes: u64 = 0,
+    traffic: Traffic = .{},
     attempts: usize = 0,
     reused_requests: u64 = 0,
     bytes: u64 = 0,
@@ -125,6 +180,8 @@ pub const WorkerConfig = struct {
                     self.io.sleep(.fromNanoseconds(wait_ns), .awake) catch {};
                 }
             }
+            const kind = if (self.spec.traffic != null) Traffic.kind(self.worker_index, req_idx) else .json;
+            const spec = if (self.spec.traffic) |routes| &routes[@backingInt(kind)] else &self.spec;
             req_idx += 1;
 
             self.attempts += 1;
@@ -157,9 +214,9 @@ pub const WorkerConfig = struct {
                 self.spec.timeout_ms,
                 request_start.?,
             ) else conn.sendAndReceive(
-                self.spec.req_headers,
-                self.spec.req_body,
-                self.spec.expected,
+                spec.req_headers,
+                spec.req_body,
+                spec.expected,
                 expect_reuse,
                 self.spec.timeout_ms,
                 request_start,
@@ -167,6 +224,7 @@ pub const WorkerConfig = struct {
             );
             if (res.ok) {
                 self.successes += 1;
+                if (self.spec.traffic != null) self.traffic.record(kind);
                 if (res.reused) self.reused_requests += 1;
                 self.bytes += res.bytes;
                 self.lat.record(self.gpa, res.total_us);

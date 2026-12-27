@@ -65,6 +65,9 @@ test "matched fixture failures retain all three sizes and cannot pass check" {
     _ = try invoke(a, tmp.dir, &.{ cli, "bench", "--suite", "core", "--matched-downloads" }, 2);
     _ = try invoke(a, tmp.dir, &.{ cli, "bench", "--suite", "downloads", "--candidate-mode", "exchange" }, 2);
     _ = try invoke(a, tmp.dir, &.{ cli, "bench", "--sweep-max", "513" }, 2);
+    _ = try invoke(a, tmp.dir, &.{ cli, "bench", "--suite", "traffic", "--active-clients", "513" }, 2);
+    _ = try invoke(a, tmp.dir, &.{ cli, "bench", "--suite", "json", "--active-clients", "0" }, 2);
+    _ = try invoke(a, tmp.dir, &.{ cli, "bench", "--suite", "core", "--active-clients", "8" }, 2);
     _ = try invoke(a, tmp.dir, &.{ cli, "bench", "--candidate-bin", "./missing", "--client-cpus", "0--1" }, 2);
     const downloads = try invoke(a, tmp.dir, &.{ cli, "bench", "--candidate-bin", "./missing", "--quick", "--suite", "downloads" }, 1);
     try t.expectEqual(@import("download.zig").cases.len, std.mem.count(u8, downloads, "\"record_type\":\"phase\""));

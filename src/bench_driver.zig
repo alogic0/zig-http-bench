@@ -24,6 +24,8 @@ const multipart_req_head = std.fmt.comptimePrint(
 
 const SuiteFlags = struct {
     core: bool = false,
+    json: bool = false,
+    traffic: bool = false,
     idle: bool = false,
     sweep: bool = false,
     mixed: bool = false,
@@ -40,6 +42,7 @@ const SuiteFlags = struct {
     fn enableFull() SuiteFlags {
         return .{
             .core = true,
+            .traffic = true,
             .idle = true,
             .sweep = true,
             .mixed = true,
@@ -62,6 +65,10 @@ const SuiteFlags = struct {
                 flags = enableFull();
             } else if (std.mem.eql(u8, tok, "core")) {
                 flags.core = true;
+            } else if (std.mem.eql(u8, tok, "json")) {
+                flags.json = true;
+            } else if (std.mem.eql(u8, tok, "traffic")) {
+                flags.traffic = true;
             } else if (std.mem.eql(u8, tok, "idle")) {
                 flags.idle = true;
             } else if (std.mem.eql(u8, tok, "sweep")) {
@@ -116,6 +123,7 @@ const Config = struct {
     suite_spec: ?[]const u8 = null,
     offered_rate: u64 = 5000,
     offered_clients: usize = 8,
+    active_clients: ?usize = null,
     idle_ms: u32 = 1000,
     idle_wait_ms: u32 = 100,
     idle_max_peers: usize = 120,
@@ -156,6 +164,7 @@ const PhaseRecord = struct {
     stream_window: usize = 0,
     streaming: bool = false,
     upload: ?upload.Metadata = null,
+    traffic: ?worker_mod.Traffic = null,
     download: ?download.Metadata = null,
     client_cpus: ?[]const u8 = null,
     server_cpus: ?[]const u8 = null,
@@ -617,6 +626,7 @@ fn runWorkloadPhase(
     const tw = order.timeWait(io) catch null;
 
     var total_ok: u64 = 0;
+    var traffic: worker_mod.Traffic = .{};
     var total_reused: u64 = 0;
     var total_bytes: u64 = 0;
     var total_errs: common.ErrorsByStage = .{};
@@ -628,6 +638,7 @@ fn runWorkloadPhase(
     var first_err: []const u8 = "";
     for (workers) |*w| {
         total_ok += w.successes;
+        if (spec.traffic != null) traffic.add(w.traffic);
         total_reused += w.reused_requests;
         total_bytes += w.bytes;
         total_errs.add(w.errors);
@@ -657,6 +668,10 @@ fn runWorkloadPhase(
     var is_ok = !merged_lat.lost_samples and !merged_ttfb.lost_samples and total_errs.total() == 0 and total_ok > 0 and (!spec.keep_alive or reuse_ok) and
         (scheduled == 0 or total_ok == scheduled);
     if (scheduled > 0 and total_ok != scheduled and first_err.len == 0) first_err = "missed_offered_load";
+    if (spec.traffic != null and !traffic.complete(total_ok)) {
+        is_ok = false;
+        if (first_err.len == 0) first_err = "incomplete_route_mix";
+    }
     if (driver.cfg.metrics and !target.is_httpz and !std.mem.eql(u8, phase_name, "warmup")) {
         driver.emitMetrics(target, server.port, spec, phase_name, paired_run_id) catch |err| {
             is_ok = false;
@@ -677,6 +692,7 @@ fn runWorkloadPhase(
         .scheduler = target.scheduler,
         .offered_rps = offered_rps_total,
         .scheduled_requests = scheduled,
+        .traffic = if (spec.traffic != null) traffic else null,
         .workload = spec.name,
         .phase = phase_name,
         .seed = driver.cfg.seed,
@@ -748,6 +764,48 @@ fn failedPhase(driver: *Driver, target: BuildTarget, workload: []const u8, phase
     };
 }
 
+const health: WorkloadSpec = .{
+    .name = "json",
+    .req_headers = req_healthz_ka,
+    .expected = .{ .exact = "{\"status\":\"ok\"}" },
+};
+const echo_body: *const [1024]u8 = &@as([1024]u8, @splat(0x5a));
+const routes = [_]WorkloadSpec{
+    health,
+    .{
+        .name = "echo",
+        .req_headers = "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\nContent-Length: 1024\r\n\r\n",
+        .req_body = echo_body,
+        .expected = .{ .exact = echo_body },
+    },
+    .{
+        .name = "multipart",
+        .req_headers = multipart_req_head,
+        .req_body = multipart_body,
+        .expected = .{ .exact = "ok" },
+    },
+    .{
+        .name = "download",
+        .req_headers = "GET /download-64k HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n",
+        .expected = .{ .repeat_byte = .{ .byte = 'x', .len = 64 * 1024 } },
+    },
+};
+
+fn runActiveSuite(driver: *Driver, target: BuildTarget, pair_id: usize, mixed: bool) void {
+    const clients = driver.cfg.active_clients orelse 8;
+    var spec = health;
+    // Use a separate key from core so both suites can run together.
+    spec.name = if (mixed) "traffic_70_20_5_5" else "active_json";
+    if (mixed) spec.traffic = &routes;
+    var srv = driver.spawnBuild(target, driver.cfg.idle_ms, @max(driver.cfg.max_conn, clients + 32), 5000, 5000, 10000) catch |err| {
+        emitSpawnFailure(driver, target, spec.name, "measure", pair_id, err);
+        return;
+    };
+    defer srv.stop(driver.io);
+    driver.emitPhase(target, runWorkloadPhase(driver, target, &srv, spec, "warmup", pair_id, clients, 0, null, 20, 0));
+    driver.emitPhase(target, runWorkloadPhase(driver, target, &srv, spec, "measure", pair_id, clients, 0, driver.cfg.duration_ms, null, 0));
+}
+
 fn runCoreSuiteForTarget(driver: *Driver, target: BuildTarget, pair_id: usize) void {
     const dur = driver.cfg.duration_ms;
     const warmup_per_client: usize = if (driver.cfg.quick) 10 else 25;
@@ -761,19 +819,8 @@ fn runCoreSuiteForTarget(driver: *Driver, target: BuildTarget, pair_id: usize) v
         defer srv.stop(driver.io);
 
         const core_specs = [_]WorkloadSpec{
-            .{
-                .name = "json",
-                .req_headers = req_healthz_ka,
-                .expected = .{ .exact = "{\"status\":\"ok\"}" },
-                .keep_alive = true,
-            },
-            .{
-                .name = "multipart",
-                .req_headers = multipart_req_head,
-                .req_body = multipart_body,
-                .expected = .{ .exact = "ok" },
-                .keep_alive = true,
-            },
+            health,
+            routes[@backingInt(worker_mod.Traffic.Kind.multipart)],
             .{
                 .name = "download",
                 .req_headers = req_download_1m_ka,
@@ -1979,7 +2026,7 @@ fn emitSummariesAndTables(driver: *Driver, suites: SuiteFlags, base_name: []cons
     }
 
     // Compact summary of any additional suites run (mixed, sweep, offered, edge).
-    if (suites.mixed or suites.sweep or suites.offered or suites.edge) {
+    if (suites.mixed or suites.sweep or suites.offered or suites.edge or suites.json or suites.traffic) {
         common.logStderr(io, "\n### Additional suites summary\n\n", .{});
         common.logStderr(io, "| Workload | Phase | {s} RPS -> cand | {s} CPU us/req -> cand | {s} p99 us -> cand | cand RSS KiB | Status |\n", .{ base_name, base_name, base_name });
         common.logStderr(io, "| --- | --- | ---: | ---: | ---: | ---: | --- |\n", .{});
@@ -2094,6 +2141,8 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
             cfg.offered_rate = try std.fmt.parseInt(u64, try nextArg(&args, arg), 10);
         } else if (std.mem.eql(u8, arg, "--offered-clients")) {
             cfg.offered_clients = try std.fmt.parseInt(usize, try nextArg(&args, arg), 10);
+        } else if (std.mem.eql(u8, arg, "--active-clients")) {
+            cfg.active_clients = try std.fmt.parseInt(usize, try nextArg(&args, arg), 10);
         } else if (std.mem.eql(u8, arg, "--idle-ms")) {
             cfg.idle_ms = try std.fmt.parseInt(u32, try nextArg(&args, arg), 10);
         } else if (std.mem.eql(u8, arg, "--idle-wait-ms")) {
@@ -2134,8 +2183,11 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
 
     if (cfg.pairs == 0 or cfg.pairs > 1000 or cfg.offered_clients == 0 or cfg.offered_clients > 1024 or
         cfg.duration_ms > 86_400_000 or cfg.stream_duration_ms > 86_400_000 or
-        !(suites.core or suites.idle or suites.sweep or suites.mixed or suites.offered or suites.edge or suites.streaming or suites.uploads or suites.downloads))
+        !(suites.json or suites.traffic or suites.core or suites.idle or suites.sweep or suites.mixed or suites.offered or suites.edge or suites.streaming or suites.uploads or suites.downloads))
         return error.InvalidArgument;
+    if (cfg.active_clients) |n| {
+        if (n == 0 or n > 512 or !(suites.json or suites.traffic)) return error.InvalidArgument;
+    }
     if (suites.downloads) {
         cfg.matched_downloads = true;
         if (cfg.duration_set and cfg.stream_duration_ms == 0) cfg.stream_duration_ms = cfg.duration_ms;
@@ -2243,6 +2295,8 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
             driver.order_index = step;
             common.logStderr(io, "--- pair {d}/{d}, position {d}, {s} ---\n", .{ pair_id + 1, cfg.pairs, step + 1, target.name });
             if (suites.core) runCoreSuiteForTarget(&driver, target, pair_id);
+            if (suites.json) runActiveSuite(&driver, target, pair_id, false);
+            if (suites.traffic) runActiveSuite(&driver, target, pair_id, true);
             if (suites.idle) runIdleProbeForTarget(&driver, target, pair_id);
             if (suites.sweep) runSweepSuiteForTarget(&driver, target, pair_id);
             if (suites.mixed) runMixedSuiteForTarget(&driver, target, pair_id);

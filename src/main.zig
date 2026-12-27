@@ -37,6 +37,7 @@ fn commandHelp(cmd: Text) !Text {
     \\  --min-rps-ratio N   Minimum candidate/baseline throughput (default 0.95)
     \\  --max-p99-ratio N   Maximum candidate/baseline p99 (default 1.10)
     \\  --max-cpu-ratio N   Optional maximum CPU per successful request ratio
+    \\  --max-rss-ratio N   Optional maximum sampled resident memory ratio
     \\  --strict            Fail on inconclusive comparisons too
     \\Single-target runs are checked for correctness. Paired runs use 95% intervals.
     \\
@@ -54,7 +55,8 @@ fn commandHelp(cmd: Text) !Text {
     if (eq(cmd, "bench")) return
     \\zig-http-bench bench --candidate-bin FIXTURE [options]
     \\  --baseline-bin FIXTURE  --httpz-bin FIXTURE  --revision LABEL
-    \\  --suite core,idle,sweep,mixed,offered,edge,streaming,uploads,downloads
+    \\  --suite core,json,traffic,idle,sweep,mixed,offered,edge,streaming,uploads,downloads
+    \\  --active-clients N  1..512 concurrent clients for json and traffic (default 8)
     \\  --sweep-max 128|256|512  --client-cpus LIST  --server-cpus LIST
     \\  --matched-downloads Compare fixed, streamed, file and slow downloads (web mode)
     \\                      Automatic with --suite downloads, optional with streaming

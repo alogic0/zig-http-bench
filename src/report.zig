@@ -19,6 +19,7 @@ const Limits = struct {
     rps: f64 = 0.95,
     p99: f64 = 1.10,
     cpu: ?f64 = null,
+    rss: ?f64 = null,
     strict: bool = false,
 
     fn parse(args: []const Text) !Limits {
@@ -40,6 +41,8 @@ const Limits = struct {
                 limits.p99 = value;
             } else if (eq(name, "--max-cpu-ratio")) {
                 limits.cpu = value;
+            } else if (eq(name, "--max-rss-ratio")) {
+                limits.rss = value;
             } else return error.InvalidArgument;
         }
         return limits;
@@ -78,6 +81,7 @@ const Phase = struct {
     errors_by_stage: common.ErrorsByStage = .{},
     streaming: bool = false,
     upload: ?uploads.Metadata = null,
+    traffic: ?@import("worker.zig").Traffic = null,
     download: ?downloads.Metadata = null,
     saturation: host.Saturation = .{},
     client_cpus: ?Text = null,
@@ -92,6 +96,9 @@ const Phase = struct {
     }
 
     fn healthy(p: Phase) bool {
+        if (p.traffic) |counts| {
+            if (!counts.complete(p.successes)) return false;
+        } else if (p.paired == null and eq(p.workload, "traffic_70_20_5_5")) return false;
         if (!p.ok or p.errors() != 0) return false;
         if (p.download) |meta| {
             if (p.upload != null or !meta.valid(p.workload, p.clients, p.successes, p.bytes)) return false;
@@ -132,6 +139,7 @@ const Summary = struct {
     rps: Ratio,
     p99_us: Ratio,
     cpu_us_per_req: ?Ratio = null,
+    rss_kib: ?Ratio = null,
     notes: Text = "",
     order_sensitive: bool = false,
     matched_uploads: bool = false,
@@ -246,6 +254,7 @@ const Transfer = struct {
 };
 
 const Series = struct {
+    missing_rss: bool = false,
     transfer: ?Transfer = null,
     ids: std.AutoHashMapUnmanaged(usize, void) = .empty,
     failed: bool = false,
@@ -304,6 +313,7 @@ const Data = struct {
         const matched = p.upload != null and p.upload.?.matched;
         if (!entry.found_existing) entry.value_ptr.* = .{ .transfer = Transfer.from(p), .expected = p.pairs_total, .matched_uploads = matched, .matched_downloads = p.download != null };
         const s = entry.value_ptr;
+        if ((p.rss_kib orelse 0) == 0) s.missing_rss = true;
         if (!std.meta.eql(s.transfer, Transfer.from(p))) d.gap = "Inconsistent transfer settings";
         if (s.matched_downloads != (p.download != null)) d.gap = "Mixed download validation modes";
         s.host_limited = s.host_limited or p.saturation.limited();
@@ -329,7 +339,7 @@ const Data = struct {
             const s = try std.json.parseFromSliceLeaky(Summary, a, line, opts);
             if (!labelSafe(s.workload) or !labelSafe(s.phase) or !labelSafe(s.baseline_build) or !labelSafe(s.candidate_build) or
                 s.valid_pairs > s.pairs_total or !validRatio(s.rps) or !validRatio(s.p99_us) or
-                !validRatio(s.cpu_us_per_req orelse .{})) return error.InvalidRecord;
+                !validRatio(s.cpu_us_per_req orelse .{}) or !validRatio(s.rss_kib orelse .{})) return error.InvalidRecord;
             try d.comparisons.append(a, .{ .data = s });
         } else if (eq(kind, "soak_cycle")) {
             const c = try std.json.parseFromSliceLeaky(Cycle, a, line, opts);
@@ -399,12 +409,16 @@ const Data = struct {
             return .inconclusive;
         }
         const cpu = s.cpu_us_per_req orelse Ratio{};
+        const rss = s.rss_kib orelse Ratio{};
+        const rss_available = !base.?.missing_rss and !cand.?.missing_rss and rss.pairs == s.pairs_total and
+            rss.baseline_median > 0 and rss.candidate_median > 0;
         const gates = [_]Verdict{
             judge(s.rps, limits.rps, true),
             judge(s.p99_us, limits.p99, false),
             if (limits.cpu) |cap| if (cpu.pairs == s.pairs_total) judge(cpu, cap, false) else .inconclusive else .pass,
+            if (limits.rss) |cap| if (rss_available) judge(rss, cap, false) else .inconclusive else .pass,
         };
-        const names = [_]Text{ "Throughput", "p99 latency", "CPU / request" };
+        const names = [_]Text{ "Throughput", "p99 latency", if (cpu.pairs == s.pairs_total) "CPU / request" else "CPU unavailable", if (rss_available) "RSS" else "RSS unavailable" };
         for (gates, names) |gate, name| {
             if (gate == .regression) {
                 row.reason = name;
@@ -413,7 +427,7 @@ const Data = struct {
         }
         for (gates, names) |gate, name| {
             if (gate == .inconclusive) {
-                row.reason = if (s.valid_pairs < 2) "Only one pair" else if (limits.cpu != null and cpu.pairs != s.pairs_total) "CPU unavailable" else name;
+                row.reason = if (s.valid_pairs < 2) "Only one pair" else name;
                 return .inconclusive;
             }
         }
@@ -516,6 +530,7 @@ pub fn check(io: Io, gpa: Allocator, args: []const Text) !void {
     if (data.pairedRun()) {
         try w.print("Paired 95% intervals, candidate / baseline. Minimum RPS {d}, maximum p99 {d}", .{ limits.rps, limits.p99 });
         if (limits.cpu) |cpu| try w.print(", maximum CPU per request {d}", .{cpu});
+        if (limits.rss) |rss| try w.print(", maximum RSS {d}", .{rss});
         try w.writeAll(".\n");
     }
     if (data.invalid_line != 0) try w.print("Invalid NDJSON record on line {d}\n", .{data.invalid_line});
@@ -535,6 +550,12 @@ pub fn check(io: Io, gpa: Allocator, args: []const Text) !void {
             if (cpu.pairs == s.pairs_total and cpu.pairs > 0) {
                 try w.print("  CPU [{d:.3}, {d:.3}]", .{ cpu.ci95_low, cpu.ci95_high });
             } else try w.writeAll("  CPU unavailable");
+        }
+        if (limits.rss != null) {
+            const rss = s.rss_kib orelse Ratio{};
+            if (rss.pairs == s.pairs_total and rss.pairs > 0 and !eq(row.reason, "RSS unavailable")) {
+                try w.print("  RSS [{d:.3}, {d:.3}]", .{ rss.ci95_low, rss.ci95_high });
+            } else try w.writeAll("  RSS unavailable");
         }
         if (row.reason.len != 0) try w.print("  {s}", .{row.reason});
         try w.writeByte('\n');
@@ -623,7 +644,7 @@ fn comparisonHeader(w: *Writer) !void {
         \\<div class="tools" hidden><input type="search" placeholder="Find a workload" aria-label="Filter comparison rows">
         \\<label><input type="checkbox"> Needs review</label><output aria-live="polite"></output></div></div>
         \\<div class="table" tabindex="0" role="region" aria-label="Paired performance results">
-        \\<table><thead><tr><th>Workload</th><th>Pairs</th><th>Requests/s ↑</th><th>p99 · µs ↓</th><th>CPU · µs/req ↓</th><th>Verdict</th></tr></thead><tbody>
+        \\<table><thead><tr><th>Workload</th><th>Pairs</th><th>Requests/s ↑</th><th>p99 · µs ↓</th><th>CPU · µs/req ↓</th><th>RSS · KiB ↓</th><th>Verdict</th></tr></thead><tbody>
     );
 }
 fn comparisonRows(w: *Writer, d: *const Data) !void {
@@ -641,11 +662,12 @@ fn comparisonRows(w: *Writer, d: *const Data) !void {
         if (s.matched_uploads) try w.writeAll(" · matched uploads");
         try w.print("</small></th><td>{d} / {d}</td>", .{ s.valid_pairs, s.pairs_total });
         if (row.verdict == .unsupported or row.verdict == .incomplete or row.verdict == .failed) {
-            try w.writeAll("<td colspan='3'>No reliable comparison</td>");
+            try w.writeAll("<td colspan='4'>No reliable comparison</td>");
         } else {
             try plot(w, s.rps, (Limits{}).rps, true, s.order_sensitive or s.host_limited);
             try plot(w, s.p99_us, (Limits{}).p99, false, s.order_sensitive or s.host_limited);
             try plot(w, s.cpu_us_per_req orelse .{}, null, false, false);
+            try plot(w, s.rss_kib orelse .{}, null, false, false);
         }
         try w.writeAll("<td>");
         try pill(w, row.verdict);
@@ -657,7 +679,7 @@ fn comparisonEnd(w: *Writer) !void {
     try w.writeAll(
         \\</tbody></table></div><div class="note">Absolute medians appear below each chart, baseline → candidate.
         \\A pass requires the throughput interval at or above 0.95× and the p99 interval at or below 1.10×.
-        \\CPU is informational. One pair, a threshold-crossing interval, generator saturation or a run-order effect leaves a result inconclusive.
+        \\CPU and RSS are informational here. One pair, a threshold-crossing interval, generator saturation or a run-order effect leaves a result inconclusive.
         \\A dash means no measurement was available.</div></section>
     );
 }
@@ -687,6 +709,7 @@ fn renderPhases(w: *Writer, d: *const Data, collapse: bool) !void {
             try escape(w, p.scheduler);
         }
         if (p.offered_rps != 0) try w.print(" · {d} req/s offered", .{p.offered_rps});
+        if (p.traffic) |v| try w.print(" · {d} JSON · {d} echo · {d} upload · {d} download", .{ v.json, v.echo, v.multipart, v.download });
         if (p.download) |meta| {
             try w.print(" · matched download · {d} KiB", .{meta.payload_bytes / 1024});
         }
@@ -858,7 +881,7 @@ pub fn history(io: Io, gpa: Allocator, args: []const Text) !void {
         if (d.invalid_line != 0 or d.gap != null) return error.InvalidRecord;
         if (!d.pairedRun() or d.comparisons.items.len == 0) return error.MissingPairs;
         const first = d.phases.items[0];
-        try w.print("<tr class='run'><th colspan='6' scope='rowgroup'>{d} · ", .{i});
+        try w.print("<tr class='run'><th colspan='7' scope='rowgroup'>{d} · ", .{i});
         try escape(w, std.fs.path.basename(path));
         try w.writeAll(" · ");
         try pill(w, d.verdict());
@@ -896,6 +919,7 @@ pub fn run(io: Io, gpa: Allocator, args: []const Text) !void {
 
 const t = std.testing;
 const good_phase = Phase{
+    .rss_kib = 4096,
     .build = "candidate",
     .workload = "get",
     .phase = "measure",
@@ -997,6 +1021,27 @@ test "paired gates use confidence bounds, custom limits and optional CPU" {
     const measured = try fixture(a, cpu);
     try (try Data.analyze(a, measured, .{})).enforce(true);
     try t.expectError(error.Regression, (try Data.analyze(a, measured, .{ .cpu = 1.1 })).enforce(false));
+}
+
+test "RSS checks require complete positive samples and use the paired interval" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const limits = try Limits.parse(&.{ "--max-rss-ratio", "1.1" });
+    try t.expectError(error.InvalidArgument, Limits.parse(&.{ "--max-rss-ratio", "0" }));
+    var s = good_summary;
+    try t.expectError(error.Inconclusive, (try Data.analyze(a, try fixture(a, s), limits)).enforce(true));
+    s.rss_kib = ratio(0.95, 1.07);
+    const input = try fixture(a, s);
+    try (try Data.analyze(a, input, limits)).enforce(true);
+    const missing = try std.mem.replaceOwned(u8, a, input, "\"rss_kib\":4096", "\"rss_kib\":0");
+    try t.expectError(error.Inconclusive, (try Data.analyze(a, missing, limits)).enforce(true));
+    s.rss_kib = ratio(1.09, 1.11);
+    try t.expectError(error.Inconclusive, (try Data.analyze(a, try fixture(a, s), limits)).enforce(true));
+    s.rss_kib = ratio(1.12, 1.15);
+    const regression = try fixture(a, s);
+    try (try Data.analyze(a, regression, .{})).enforce(true);
+    try t.expectError(error.Regression, (try Data.analyze(a, regression, limits)).enforce(false));
 }
 
 test "an order effect or one pair cannot establish a difference" {

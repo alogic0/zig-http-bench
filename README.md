@@ -159,7 +159,10 @@ comparison for release decisions.
 
 The default check requires throughput at least 0.95× and p99 at most
 1.10× the baseline. Use `--max-cpu-ratio 1.05` to add a CPU ceiling when
-both PIDs were measured. Each ratio is candidate divided by baseline.
+both PIDs were measured. Add `--max-rss-ratio 1.10` to check sampled
+resident memory after each phase. Missing or zero RSS samples make
+this check inconclusive. Both resource checks are opt-in and independent.
+Each ratio is candidate divided by baseline.
 The reported 95% interval uses 1,000 seeded bootstrap resamples of the
 median paired ratio. An interval wholly on the wrong side of a gate is a
 regression. Overlapping intervals, single pairs and order effects are
@@ -205,6 +208,18 @@ kernel reading cannot establish saturation. Affinity alone cannot
 account for cgroup quotas, other processes or contention between siblings.
 
 ## Managed fixtures
+
+Use `--suite json,traffic --active-clients 8` for focused, continuous
+keep-alive comparisons. The client count accepts 1 to 512. Each suite
+starts a fresh process and warms it with 20 requests per client.
+`json` checks the health response. In `traffic`, each client repeats
+20 requests with staggered starting positions. Each cycle contains 14
+JSON responses, four 1 KiB POST echoes, one 64 KiB multipart upload and
+one 64 KiB download. All four routes must succeed, including exact
+response bytes. The phase records the completed counts under `traffic`.
+Partial cycles can slightly change proportions. This synthetic mix is
+separate from `mixed`, which keeps 120 idle connections alongside eight
+active clients. The `full` suite includes `traffic`.
 
 `bench` and `soak` support the server-specific protocol extracted from
 `zig-http-server/bench`. That repository builds its own fixture binaries,

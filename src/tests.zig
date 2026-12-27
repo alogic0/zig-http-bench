@@ -270,6 +270,7 @@ test "CLI exercises real sockets, request pacing, reports, failure exits and pri
         try t.expectEqual(4, phase.reused_requests);
         try t.expectEqual(5, phase.scheduled_requests);
         try t.expect(phase.cpu_us_per_req == null and phase.threads == null);
+        try t.expect(phase.server_cpu_ticks == null);
     }
     const summary = try std.json.parseFromSliceLeaky(@import("runner.zig").Summary, a, lines.next() orelse return error.NoSummary, .{});
     try t.expectEqualStrings(version, summary.revision);

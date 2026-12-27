@@ -125,6 +125,7 @@ const Phase = struct {
     schedule_delay_us: ?Percentiles = null,
     request_latency_us: ?Percentiles = null,
     cpu_us_per_req: ?f64 = null,
+    server_cpu_ticks: ?common.CpuTicks = null,
     rss_kib: ?u64 = null,
     threads: ?usize = null,
     time_wait_before: ?usize = null,
@@ -1029,6 +1030,16 @@ fn renderPhases(w: *Writer, d: *const Data, collapse: bool) !void {
             try meter(w, @floatFromInt(p.latency_us.p99), @floatFromInt(d.max_p99), true);
             try w.writeAll("</td>");
             if (p.cpu_us_per_req != null and p.startup == null) try w.print("<td>{d:.2}", .{p.cpu_us_per_req.?}) else try w.writeAll("<td>—");
+            if (p.server_cpu_ticks) |ticks| {
+                if (ticks.usable() and p.successes != 0 and p.cpu_us_per_req != null and p.startup == null) {
+                    const unit = 1e6 / @as(f64, @floatFromInt(ticks.per_second)) / @as(f64, @floatFromInt(p.successes));
+                    try w.print("<small>User ≈{d:.2} · System ≈{d:.2}</small><small>{d} ticks/s</small>", .{
+                        unit * @as(f64, @floatFromInt(ticks.user)),
+                        unit * @as(f64, @floatFromInt(ticks.system)),
+                        ticks.per_second,
+                    });
+                }
+            }
             if ((p.upload != null or p.download != null) and p.cpu_us_per_gib != null) try w.print("<small>{d:.0} µs/GiB</small>", .{p.cpu_us_per_gib.?});
             if (p.client_cpu_us != null and p.startup == null) try w.print("<small>Client {d:.2} ms</small>", .{@as(f64, @floatFromInt(p.client_cpu_us.?)) / 1000});
             try w.writeAll("</td>");
@@ -1053,7 +1064,8 @@ fn renderPhases(w: *Writer, d: *const Data, collapse: bool) !void {
     }
     try w.writeAll(
         \\</tbody></table></div><div class='note'>Bars are relative to the largest measured value in each column.
-        \\Order 1 ran first. Client CPU is the total for the phase. TIME_WAIT counts cover the entire host,
+        \\Order 1 ran first. Server user and system CPU per request are approximate. Individual ticks can make the split differ from the total.
+        \\Client CPU is the total for the phase. TIME_WAIT counts cover the entire host,
         \\with before → after values when available. Successful warmups are omitted. A dash indicates an unavailable reading.</div>
     );
     try w.writeAll(if (collapse) "</details>" else "</section>");
@@ -1335,6 +1347,30 @@ test "generator saturation overrides clean ratios and transfers require identica
     try t.expect(d.gap != null);
     p.client_cpus = "2";
     try t.expectError(error.InvalidRecord, d.addPhase(a, p));
+}
+
+test "CPU tick diagnostics use successful requests and never replace total CPU" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = good_phase;
+    p.successes = 100_000;
+    p.cpu_us_per_req = 4.51;
+    p.server_cpu_ticks = .{ .user = 15, .system = 30, .per_second = 100 };
+    var input: Writer.Allocating = .init(a);
+    try record(&input.writer, p);
+    const d = try Data.analyze(a, input.written(), .{});
+    try d.enforce(true);
+    var html: Writer.Allocating = .init(a);
+    try renderPhases(&html.writer, &d, false);
+    try t.expect(std.mem.indexOf(u8, html.written(), "<td>4.51<small>User ≈1.50 · System ≈3.00</small><small>100 ticks/s</small>") != null);
+    const row = &d.phases.items[0];
+    for ([_]?common.CpuTicks{ null, .{ .user = 8, .system = 2, .per_second = 100 }, .{ .user = 8, .system = 50, .per_second = 0 } }) |ticks| {
+        row.server_cpu_ticks = ticks;
+        var other: Writer.Allocating = .init(a);
+        try renderPhases(&other.writer, &d, false);
+        try t.expect(std.mem.indexOf(u8, other.written(), "<td>4.51</td>") != null);
+    }
 }
 
 test "paired gates use confidence bounds, custom limits and optional CPU" {

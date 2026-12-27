@@ -233,41 +233,105 @@ test "lost samples cannot yield a usable aggregate" {
     try t.expectEqual(0, other.summarize().p99);
 }
 
+/// Linux process-wide CPU deltas. Keep the kernel units in the capture
+/// so reports can distinguish tick resolution from the process CPU clock.
+pub const CpuTicks = struct {
+    user: u64,
+    system: u64,
+    per_second: u64,
+
+    pub fn usable(self: CpuTicks) bool {
+        // A single tick should account for at most 5% of the sample.
+        return self.per_second != 0 and self.user +| self.system >= 20;
+    }
+};
+
+const ProcTimes = struct {
+    user: u64,
+    system: u64,
+    start: u64,
+
+    fn parse(stat: []const u8) ?ProcTimes {
+        // Field 2 (comm) can contain spaces, newlines and parentheses.
+        const end = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return null;
+        var parts = std.mem.tokenizeAny(u8, stat[end + 1 ..], " \n");
+        for (3..14) |_| _ = parts.next() orelse return null;
+        const user = std.fmt.parseUnsigned(u64, parts.next() orelse return null, 10) catch return null;
+        const system = std.fmt.parseUnsigned(u64, parts.next() orelse return null, 10) catch return null;
+        for (16..22) |_| _ = parts.next() orelse return null;
+        const start = std.fmt.parseUnsigned(u64, parts.next() orelse return null, 10) catch return null;
+        return .{ .user = user, .system = system, .start = start };
+    }
+};
+
 pub const ProcStat = struct {
     cpu_us: u64 = 0,
+    times: ?ProcTimes = null,
     rss_kib: u64 = 0,
     peak_rss_kib: u64 = 0,
     threads: usize = 0,
     fds: usize = 0,
     alive: bool = false,
+
+    pub fn cpuTicksSince(after: ProcStat, before: ProcStat) ?CpuTicks {
+        const a = before.times orelse return null;
+        const b = after.times orelse return null;
+        if (a.start != b.start or b.user < a.user or b.system < a.system) return null;
+        const ticks: CpuTicks = .{
+            .user = b.user - a.user,
+            .system = b.system - a.system,
+            .per_second = clockTicksPerSecond(),
+        };
+        return if (ticks.usable()) ticks else null;
+    }
 };
 
-var cached_clk_tck: std.atomic.Value(u64) = .init(0);
+fn clockTicksPerSecond() u64 {
+    const getauxval = if (@import("builtin").link_libc) std.c.getauxval else linux.getauxval;
+    return getauxval(std.elf.AT.CLKTCK);
+}
 
-pub fn getClkTck(io: Io) u64 {
-    const cached = cached_clk_tck.load(.acquire);
-    if (cached != 0) return cached;
-    var clk: u64 = 100;
-    if (Io.Dir.openFileAbsolute(io, "/proc/self/auxv", .{})) |f| {
-        defer f.close(io);
-        var buf: [4096]u8 = undefined;
-        var r = f.readerStreaming(io, &buf);
-        var raw: [4096]u8 = undefined;
-        const n = r.interface.readSliceShort(&raw) catch 0;
-        const step = @sizeOf(usize) * 2;
-        var off: usize = 0;
-        while (off + step <= n) : (off += step) {
-            const key = std.mem.readInt(usize, raw[off..][0..@sizeOf(usize)], .little);
-            const val = std.mem.readInt(usize, raw[off + @sizeOf(usize) ..][0..@sizeOf(usize)], .little);
-            if (key == 0) break;
-            if (key == 17 and val > 0) { // AT_CLKTCK
-                clk = @intCast(val);
-                break;
-            }
-        }
-    } else |_| {}
-    cached_clk_tck.store(clk, .release);
-    return clk;
+pub fn getClkTck(_: Io) u64 {
+    // Retain the historical fallback for aggregate CPU only.
+    const hz = clockTicksPerSecond();
+    return if (hz == 0) 100 else hz;
+}
+
+test "process CPU fields skip the whole command and exclude child CPU" {
+    const t = std.testing;
+    const prefix = "809 (worker) /\n(name)) S 1 2 3 4 5 6 7 8 9 10 ";
+    const tail = " 99 88 -1 0 4 0 88776655 400000";
+    const times = ProcTimes.parse(prefix ++ "101 233" ++ tail).?;
+    try t.expectEqual(101, times.user);
+    try t.expectEqual(233, times.system);
+    try t.expectEqual(88776655, times.start);
+    try t.expect(ProcTimes.parse("missing") == null);
+    try t.expect(ProcTimes.parse(prefix ++ "101 233") == null);
+    try t.expect(ProcTimes.parse(prefix ++ "101 -1" ++ tail) == null);
+    try t.expect(ProcTimes.parse(prefix ++ "bad 233" ++ tail) == null);
+}
+
+test "process CPU split needs a stable process and sufficient CPU ticks" {
+    const t = std.testing;
+    const before: ProcStat = .{ .times = .{ .start = 4321, .user = 7, .system = 1 } };
+    var after: ProcStat = .{ .times = .{ .start = 4321, .user = 12, .system = 16 } };
+    const split = after.cpuTicksSince(before).?;
+    try t.expectEqual(5, split.user);
+    try t.expectEqual(15, split.system);
+    try t.expect(split.per_second > 0);
+    try t.expect(after.cpuTicksSince(.{}) == null);
+    try t.expect((ProcStat{}).cpuTicksSince(before) == null);
+    after.times.?.start += 1;
+    try t.expect(after.cpuTicksSince(before) == null);
+    after.times.?.start -= 1;
+    after.times.?.system -= 1;
+    try t.expect(after.cpuTicksSince(before) == null);
+    after.times.?.system = 60;
+    after.times.?.user = 6;
+    try t.expect(after.cpuTicksSince(before) == null);
+    after.times.?.system = 0;
+    after.times.?.user = 60;
+    try t.expect(after.cpuTicksSince(before) == null);
 }
 
 pub fn readSelfCpuUs() u64 {
@@ -322,23 +386,12 @@ pub fn readProcStat(io: Io, gpa: Allocator, pid: std.posix.pid_t) ProcStat {
     defer gpa.free(stat_raw);
     result.alive = true;
 
-    if (readPidCpuClockUs(pid)) |exact_us| {
+    const precise = readPidCpuClockUs(pid);
+    result.times = ProcTimes.parse(stat_raw);
+    if (precise) |exact_us| {
         result.cpu_us = exact_us;
-    } else if (std.mem.lastIndexOfScalar(u8, stat_raw, ')')) |rparen| {
-        var parts = std.mem.tokenizeAny(u8, stat_raw[rparen + 1 ..], " \n");
-        var ok = true;
-        for (0..11) |_| {
-            if (parts.next() == null) {
-                ok = false;
-                break;
-            }
-        }
-        if (ok) {
-            const utime = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
-            const stime = std.fmt.parseInt(u64, parts.next() orelse "0", 10) catch 0;
-            const clk = getClkTck(io);
-            result.cpu_us = (utime + stime) * (1_000_000 / clk);
-        }
+    } else if (result.times) |times| {
+        result.cpu_us = (times.user + times.system) * (1_000_000 / getClkTck(io));
     }
 
     // 2. /proc/<pid>/status -> Threads, VmHWM, VmRSS

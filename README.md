@@ -225,6 +225,19 @@ different physical cores for each group. Each unspecified mask inherits
 the original affinity. Only the benchmark and its own child processes
 are affected. The driver records both requested lists in managed phases.
 
+Managed phases and local `run` phases with a PID can also report
+`server_cpu_ticks`. Its `user` and `system` fields are deltas from the same
+two Linux process snapshots used for total CPU. The `per_second` field
+gives the clock tick frequency. At 100 ticks/s each tick represents 10 ms
+of process CPU time. The split is null when either sample is unavailable,
+the process start time changes, counters go backwards, the frequency is
+unknown or fewer than 20 ticks were recorded in total.
+
+The HTML report estimates user and system µs per successful request.
+These values may sum to a slightly different total because of tick
+rounding. CPU comparisons and gates continue to use `cpu_us_per_req`
+from the higher-resolution process clock when available.
+
 The `saturation` flags report CPU time at or above 95% of the available
 logical CPU time for phases at least 250 ms long. They also flag a sampled
 TIME_WAIT count at or above 90% of the kernel's `tcp_max_tw_buckets` limit.
@@ -475,6 +488,16 @@ Choose matched mode for comparisons where validation costs matter.
 ```sh
 jqz --ndjson 'where(.record_type=="phase" and .phase=="measure") | [.workload,.build,.successes,.rps,.latency_us.p99,.ok]' live.ndjson
 jqz --ndjson 'where(.record_type=="summary") | [.workload,.valid_pairs,.rps.ratio_median,.order_sensitive]' live.ndjson
+```
+
+To inspect the approximate server CPU split in µs per successful request,
+use a capture with local process measurements.
+
+```sh
+jqz --ndjson 'where(.record_type=="phase" and .phase!="warmup" and (.server_cpu_ticks? ?? null) != null and .successes>0)
+  | {build,workload,phase,
+     user_us:divide(.server_cpu_ticks.user*1000000,.server_cpu_ticks.per_second*.successes,3),
+     system_us:divide(.server_cpu_ticks.system*1000000,.server_cpu_ticks.per_second*.successes,3)}' live.ndjson
 ```
 
 ## Package version

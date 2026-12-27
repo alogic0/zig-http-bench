@@ -308,6 +308,8 @@ pub fn detectGitRevision(io: Io, gpa: Allocator) []u8 {
 }
 
 pub const ManagedServer = struct {
+    connection_limit: ?usize = null,
+    idle_timeout_ms: ?u32 = null,
     child: std.process.Child,
     started: Io.Timestamp,
     pid: std.posix.pid_t,

@@ -21,6 +21,9 @@ const Limits = struct {
     p99: f64 = 1.10,
     cpu: ?f64 = null,
     rss: ?f64 = null,
+    min_pairs: usize = 2,
+    min_samples: u64 = 0,
+    release_goals: bool = false,
     strict: bool = false,
 
     fn parse(args: []const Text) !Limits {
@@ -32,8 +35,21 @@ const Limits = struct {
                 limits.strict = true;
                 continue;
             }
+            if (eq(name, "--release-goals")) {
+                limits.release_goals = true;
+                continue;
+            }
             i += 1;
             if (i == args.len) return error.InvalidArgument;
+            if (eq(name, "--min-pairs") or eq(name, "--min-p99-samples")) {
+                const n = std.fmt.parseUnsigned(usize, args[i], 10) catch return error.InvalidArgument;
+                if (n == 0) return error.InvalidArgument;
+                if (eq(name, "--min-pairs")) {
+                    if (n < 2) return error.InvalidArgument;
+                    limits.min_pairs = n;
+                } else limits.min_samples = n;
+                continue;
+            }
             const value = std.fmt.parseFloat(f64, args[i]) catch return error.InvalidArgument;
             if (!std.math.isFinite(value) or value <= 0) return error.InvalidArgument;
             if (eq(name, "--min-rps-ratio")) {
@@ -47,6 +63,19 @@ const Limits = struct {
             } else return error.InvalidArgument;
         }
         return limits;
+    }
+
+    fn forSummary(self: Limits, s: Summary, clients: usize) Limits {
+        var result = self;
+        if (!self.release_goals or !eq(s.baseline_build, "httpz")) return result;
+        const json = eq(s.workload, "active_json") or eq(s.workload, "json");
+        const traffic = eq(s.workload, "traffic_70_20_5_5");
+        if (clients == 8 and (json or traffic)) {
+            result.rps = @max(self.rps, if (json) @as(f64, 1.50) else 1.60);
+            result.cpu = @min(self.cpu orelse 1, if (json) @as(f64, 0.80) else 0.75);
+        }
+        if (clients >= 128) result.p99 = @min(self.p99, 1.05);
+        return result;
     }
 };
 
@@ -69,6 +98,16 @@ const Phase = struct {
     revision: Text = "",
     zig_version: Text = "",
     scheduler: Text = "",
+    configured_workers: ?usize = null,
+    mode: Text = "",
+    metrics_enabled: bool = false,
+    measurement_ms: ?u64 = null,
+    idle_timeout_ms: ?u32 = null,
+    connection_limit: ?usize = null,
+    hot_wait_ms: ?u32 = null,
+    idle_peers: usize = 0,
+    idle_rounds: ?usize = null,
+    idle_wait_ms: ?u32 = null,
     seed: ?u64 = null,
     clients: usize = 0,
     elapsed_ms: f64 = 0,
@@ -99,6 +138,11 @@ const Phase = struct {
     }
 
     fn healthy(p: Phase) bool {
+        if (p.idle_rounds) |rounds| {
+            if (!eq(p.workload, "idle_probe") or p.idle_peers == 0 or rounds == 0 or p.idle_wait_ms == null or
+                @as(u128, rounds) * p.idle_peers != p.reused_requests or p.reused_requests != p.latency_us.count or
+                p.successes < p.reused_requests or p.latency_us.count < 101) return false;
+        }
         if (p.traffic) |counts| {
             if (!counts.complete(p.successes)) return false;
         } else if (p.paired == null and eq(p.workload, "traffic_70_20_5_5")) return false;
@@ -262,6 +306,11 @@ const Transfer = struct {
 };
 
 const Series = struct {
+    clients: usize = 0,
+    min_samples: u64 = std.math.maxInt(u64),
+    idle_rounds: ?usize = null,
+    idle_wait_ms: ?u32 = null,
+    measured_ms: ?u64 = null,
     missing_rss: bool = false,
     transfer: ?Transfer = null,
     ids: std.AutoHashMapUnmanaged(usize, void) = .empty,
@@ -327,6 +376,15 @@ const Data = struct {
         const matched = p.upload != null and p.upload.?.matched;
         if (!entry.found_existing) entry.value_ptr.* = .{ .transfer = Transfer.from(p), .expected = p.pairs_total, .matched_uploads = matched, .matched_downloads = p.download != null };
         const s = entry.value_ptr;
+        if (!entry.found_existing) {
+            s.clients = p.clients;
+            s.idle_rounds = p.idle_rounds;
+            s.idle_wait_ms = p.idle_wait_ms;
+            s.measured_ms = p.measurement_ms;
+        } else if (s.clients != p.clients or s.idle_rounds != p.idle_rounds or s.idle_wait_ms != p.idle_wait_ms or s.measured_ms != p.measurement_ms) {
+            d.gap = "Inconsistent phase settings";
+        }
+        s.min_samples = @min(s.min_samples, p.latency_us.count);
         if ((p.rss_kib orelse 0) == 0) s.missing_rss = true;
         if (!std.meta.eql(s.transfer, Transfer.from(p))) d.gap = "Inconsistent transfer settings";
         if (s.matched_downloads != (p.download != null)) d.gap = "Mixed download validation modes";
@@ -368,7 +426,7 @@ const Data = struct {
         } else if (!eq(kind, "metrics")) return error.InvalidRecord;
     }
 
-    fn compare(d: *Data, a: Allocator, row: *Comparison, limits: Limits) !Verdict {
+    fn compare(d: *Data, a: Allocator, row: *Comparison, settings: Limits) !Verdict {
         const s = row.data;
         const base = d.series.getPtr(try key(a, s.baseline_build, s.workload, s.phase));
         const cand = d.series.getPtr(try key(a, s.candidate_build, s.workload, s.phase));
@@ -414,6 +472,20 @@ const Data = struct {
             return .incomplete;
         }
         if (eq(s.baseline_build, s.candidate_build)) return .observed;
+        const limits = settings.forSummary(s, cand.?.clients);
+        if (base.?.idle_rounds != cand.?.idle_rounds or base.?.idle_wait_ms != cand.?.idle_wait_ms or base.?.measured_ms != cand.?.measured_ms) {
+            row.reason = "Mismatched measurement settings";
+            return .incomplete;
+        }
+        if (s.valid_pairs < limits.min_pairs) {
+            row.reason = if (s.valid_pairs == 1) "Only one pair" else "Too few paired measurements";
+            return .inconclusive;
+        }
+        const required = if (eq(s.workload, "idle_probe")) @max(101, limits.min_samples) else limits.min_samples;
+        if (@min(base.?.min_samples, cand.?.min_samples) < required) {
+            row.reason = "Too few p99 observations";
+            return .inconclusive;
+        }
         if (s.host_limited or base.?.host_limited or cand.?.host_limited) {
             row.reason = "Generator CPU or TIME_WAIT near capacity";
             return .inconclusive;
@@ -554,7 +626,9 @@ pub fn check(io: Io, gpa: Allocator, args: []const Text) !void {
         try w.print("Paired 95% intervals, candidate / baseline. Minimum RPS {d}, maximum p99 {d}", .{ limits.rps, limits.p99 });
         if (limits.cpu) |cpu| try w.print(", maximum CPU per request {d}", .{cpu});
         if (limits.rss) |rss| try w.print(", maximum RSS {d}", .{rss});
+        try w.print(", minimum pairs {d}, minimum p99 observations {d}", .{ limits.min_pairs, limits.min_samples });
         try w.writeAll(".\n");
+        if (limits.release_goals) try w.writeAll("httpz goals at eight clients require JSON rate 1.50× and CPU ≤0.80×, mixed rate 1.60× and CPU ≤0.75×. At 128 or more clients p99 must be ≤1.05×. Stricter user limits still apply.\n");
     }
     if (data.invalid_line != 0) try w.print("Invalid NDJSON record on line {d}\n", .{data.invalid_line});
     if (data.gap) |reason| try w.print("{s}\n", .{reason});
@@ -568,7 +642,7 @@ pub fn check(io: Io, gpa: Allocator, args: []const Text) !void {
             row.verdict.label(), s.candidate_build, s.baseline_build,  s.workload,         s.phase, s.valid_pairs, s.pairs_total,
             s.rps.ci95_low,      s.rps.ci95_high,   s.p99_us.ci95_low, s.p99_us.ci95_high,
         });
-        if (limits.cpu != null) {
+        if (limits.cpu != null or limits.release_goals) {
             const cpu = s.cpu_us_per_req orelse Ratio{};
             if (cpu.pairs == s.pairs_total and cpu.pairs > 0) {
                 try w.print("  CPU [{d:.3}, {d:.3}]", .{ cpu.ci95_low, cpu.ci95_high });
@@ -732,6 +806,10 @@ fn renderPhases(w: *Writer, d: *const Data, collapse: bool) !void {
             try escape(w, p.scheduler);
         }
         if (p.offered_rps != 0) try w.print(" · {d} req/s offered", .{p.offered_rps});
+        if (p.idle_rounds) |rounds| try w.print(" · {d} idle peers × {d} rounds · {d} reuse samples · {d} ms wait", .{ p.idle_peers, rounds, p.reused_requests, p.idle_wait_ms orelse 0 });
+        if (p.configured_workers) |workers| if (eq(p.scheduler, "epoll")) {
+            if (workers == 0) try w.writeAll(" · automatic pool") else try w.print(" · {d} workers", .{workers});
+        };
         if (p.traffic) |v| try w.print(" · {d} JSON · {d} echo · {d} upload · {d} download", .{ v.json, v.echo, v.multipart, v.download });
         if (p.startup) |meta| {
             try w.print(" · {d} independent starts · rate excludes process launch", .{meta.samples});

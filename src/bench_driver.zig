@@ -29,6 +29,7 @@ const SuiteFlags = struct {
     traffic: bool = false,
     idle: bool = false,
     sweep: bool = false,
+    workers: bool = false,
     mixed: bool = false,
     offered: bool = false,
     edge: bool = false,
@@ -75,6 +76,8 @@ const SuiteFlags = struct {
                 flags.idle = true;
             } else if (std.mem.eql(u8, tok, "sweep")) {
                 flags.sweep = true;
+            } else if (std.mem.eql(u8, tok, "workers")) {
+                flags.workers = true;
             } else if (std.mem.eql(u8, tok, "mixed")) {
                 flags.mixed = true;
             } else if (std.mem.eql(u8, tok, "offered")) {
@@ -117,6 +120,8 @@ const Config = struct {
     client_cpus: ?[]const u8 = null,
     server_cpus: ?[]const u8 = null,
     sweep_max: usize = 128,
+    worker_sweep: ?[]const u8 = null,
+    idle_samples: ?usize = null,
     startup_samples: ?usize = null,
     upload_duration_ms: ?u64 = null,
     revision: ?[]const u8 = null,
@@ -206,6 +211,12 @@ const PhaseRecord = struct {
     ttfb_p99_us: u64 = 0,
     cpu_us_per_gib: f64 = 0,
     idle_gap_min_ms: f64 = 0,
+    idle_rounds: ?usize = null,
+    idle_wait_ms: ?u32 = null,
+    measurement_ms: ?u64 = null,
+    metrics_enabled: bool = false,
+    connection_limit: ?usize = null,
+    idle_timeout_ms: ?u32 = null,
     idle_gap_max_ms: f64 = 0,
     premature_closes: u64 = 0,
     expired_closes: u64 = 0,
@@ -324,6 +335,7 @@ const Driver = struct {
         var rec = phase;
         rec.order_index = self.order_index;
         rec.configured_workers = target.workers;
+        rec.metrics_enabled = self.cfg.metrics and !target.is_httpz;
         rec.hot_wait_ms = target.hot_wait_ms;
         rec.stream_window = target.stream_window;
         rec.streaming = target.streaming;
@@ -485,7 +497,10 @@ const Driver = struct {
         }
         if (target.startup) return common.ManagedServer.spawnReady(self.io, argv.items, chosen_port, &self.placement);
         const expected_port = if (target.is_httpz) chosen_port else null;
-        return common.ManagedServer.spawnPlaced(self.io, self.gpa, argv.items, expected_port, target.is_httpz, &self.placement);
+        var server = try common.ManagedServer.spawnPlaced(self.io, self.gpa, argv.items, expected_port, target.is_httpz, &self.placement);
+        server.connection_limit = if (target.is_httpz) 8192 else max_conn;
+        server.idle_timeout_ms = idle_ms;
+        return server;
     }
 };
 
@@ -713,6 +728,9 @@ fn runWorkloadPhase(
         .mode = target.mode,
         .scheduler = target.scheduler,
         .offered_rps = offered_rps_total,
+        .measurement_ms = duration_ms,
+        .connection_limit = server.connection_limit,
+        .idle_timeout_ms = server.idle_timeout_ms,
         .scheduled_requests = scheduled,
         .traffic = if (spec.traffic != null) traffic else null,
         .workload = spec.name,
@@ -899,6 +917,65 @@ fn runCoreSuiteForTarget(driver: *Driver, target: BuildTarget, pair_id: usize) v
     }
 }
 
+const WorkerSweep = struct {
+    const Limit = struct {
+        workers: usize,
+        label: [20]u8 = undefined,
+        len: usize = 0,
+    };
+    limits: [16]Limit = undefined,
+    count: usize = 0,
+
+    fn parse(input: []const u8) !WorkerSweep {
+        var result: WorkerSweep = .{};
+        var it = std.mem.splitScalar(u8, input, ',');
+        while (it.next()) |token| {
+            if (result.count == result.limits.len) return error.InvalidArgument;
+            const n = if (std.mem.eql(u8, token, "auto")) 0 else try std.fmt.parseUnsigned(usize, token, 10);
+            if (n > 512) return error.InvalidArgument;
+            for (result.limits[0..result.count]) |item| if (item.workers == n) return error.InvalidArgument;
+            const item = &result.limits[result.count];
+            item.* = .{ .workers = n };
+            const name = if (n == 0) try std.fmt.bufPrint(&item.label, "workers_auto", .{}) else try std.fmt.bufPrint(&item.label, "workers_{d}", .{n});
+            item.len = name.len;
+            result.count += 1;
+        }
+        return result;
+    }
+
+    fn run(grid: *const WorkerSweep, driver: *Driver, target: BuildTarget, pair_id: usize) void {
+        const clients = driver.cfg.active_clients orelse 8;
+        var spec = health;
+        spec.name = "worker_json";
+        var capacity = @max(driver.cfg.max_conn, clients + 32);
+        for (grid.limits[0..grid.count]) |item| capacity = @max(capacity, item.workers);
+        // Rotate the order within each pair. Give every cell a fresh process,
+        // the same connection limit and a separately measured reference.
+        for (0..grid.count) |i| {
+            const item = &grid.limits[(i + pair_id) % grid.count];
+            const phase = item.label[0..item.len];
+            var build = target;
+            if (std.mem.eql(u8, target.name, "candidate")) build.workers = item.workers;
+            var srv = driver.spawnBuild(build, driver.cfg.idle_ms, capacity, 5000, 5000, 10000) catch |err| {
+                emitSpawnFailure(driver, build, spec.name, phase, pair_id, err);
+                continue;
+            };
+            defer srv.stop(driver.io);
+            driver.emitPhase(build, runWorkloadPhase(driver, build, &srv, spec, "warmup", pair_id, clients, 0, null, 20, 0));
+            driver.emitPhase(build, runWorkloadPhase(driver, build, &srv, spec, phase, pair_id, clients, 0, driver.cfg.duration_ms, null, 0));
+        }
+    }
+};
+
+test "worker sweeps reject duplicate or unbounded settings and preserve labels" {
+    const grid = try WorkerSweep.parse("auto,2,8");
+    try std.testing.expectEqual(3, grid.count);
+    try std.testing.expectEqualStrings("workers_8", grid.limits[2].label[0..grid.limits[2].len]);
+    try std.testing.expectError(error.InvalidArgument, WorkerSweep.parse("auto,0"));
+    try std.testing.expectError(error.InvalidArgument, WorkerSweep.parse("513"));
+    try std.testing.expectError(error.InvalidArgument, WorkerSweep.parse("3,3"));
+}
+
 fn runIdleProbeForTarget(driver: *Driver, target: BuildTarget, pair_id: usize) void {
     const io = driver.io;
     const gpa = driver.gpa;
@@ -999,7 +1076,6 @@ fn runIdleProbeForTarget(driver: *Driver, target: BuildTarget, pair_id: usize) v
             if (res.ok) {
                 successes += 1;
                 bytes += res.bytes;
-                lat.record(gpa, res.total_us);
             } else {
                 switch (res.fail_stage orelse .read_head) {
                     .connect => errs.connect += 1,
@@ -1013,69 +1089,75 @@ fn runIdleProbeForTarget(driver: *Driver, target: BuildTarget, pair_id: usize) v
             }
         }
 
-        // Wait idle_wait_ms (default 100ms) and sample server memory/threads/fds at steady idle.
-        io.sleep(.fromMilliseconds(driver.cfg.idle_wait_ms), .awake) catch {};
-        const idle_stat = common.readProcStat(io, gpa, srv.pid);
+        // Only reuse transactions contribute to latency. Each additional
+        // round includes a real idle period and exercises every socket.
+        const minimum = driver.cfg.idle_samples orelse if (driver.cfg.quick) @as(usize, 101) else 256;
+        const rounds = (minimum + stage.peers - 1) / stage.peers;
+        var idle_stat = before_srv;
+        for (0..rounds) |round| {
+            io.sleep(.fromMilliseconds(driver.cfg.idle_wait_ms), .awake) catch {};
+            if (round + 1 == rounds) idle_stat = common.readProcStat(io, gpa, srv.pid);
 
-        // Reuse EVERY open socket, timestamping gap between last response end and next request start.
-        for (conns[0..open_count], 0..) |*c, idx| {
-            const next_start = Io.Timestamp.now(io, .awake);
-            const gap_ns = if (c.last_done_ns > 0) next_start.nanoseconds - c.last_done_ns else 0;
-            const gap_ms = @as(f64, @floatFromInt(@max(@as(i96, 0), gap_ns))) / 1_000_000.0;
-            if (gap_ms < min_gap_ms) min_gap_ms = gap_ms;
-            if (gap_ms > max_gap_ms) max_gap_ms = gap_ms;
+            // Reuse EVERY open socket, timestamping gap between last response end and next request start.
+            for (conns[0..open_count], 0..) |*c, idx| {
+                const next_start = Io.Timestamp.now(io, .awake);
+                const gap_ns = if (c.last_done_ns > 0) next_start.nanoseconds - c.last_done_ns else 0;
+                const gap_ms = @as(f64, @floatFromInt(@max(@as(i96, 0), gap_ns))) / 1_000_000.0;
+                if (gap_ms < min_gap_ms) min_gap_ms = gap_ms;
+                if (gap_ms > max_gap_ms) max_gap_ms = gap_ms;
 
-            const res = c.sendAndReceive(
-                req_healthz_ka,
-                null,
-                .{ .exact = "{\"status\":\"ok\"}" },
-                true,
-                5000,
-                null,
-                0,
-            );
-            if (res.ok) {
-                successes += 1;
-                reused += 1;
-                bytes += res.bytes;
-                lat.record(gpa, res.total_us);
-            } else {
-                const limit_f: f64 = @floatFromInt(driver.cfg.idle_ms);
-                const is_expired = (driver.cfg.idle_ms > 0 and gap_ms >= limit_f);
-                if (is_expired) {
-                    expired_closes += 1;
-                    errs.timeout += 1;
+                const res = c.sendAndReceive(
+                    req_healthz_ka,
+                    null,
+                    .{ .exact = "{\"status\":\"ok\"}" },
+                    true,
+                    5000,
+                    null,
+                    0,
+                );
+                if (res.ok) {
+                    successes += 1;
+                    reused += 1;
+                    bytes += res.bytes;
+                    lat.record(gpa, res.total_us);
                 } else {
-                    premature_closes += 1;
-                    errs.reuse += 1;
+                    const limit_f: f64 = @floatFromInt(driver.cfg.idle_ms);
+                    const is_expired = (driver.cfg.idle_ms > 0 and gap_ms >= limit_f);
+                    if (is_expired) {
+                        expired_closes += 1;
+                        errs.timeout += 1;
+                    } else {
+                        premature_closes += 1;
+                        errs.reuse += 1;
+                    }
+                    if (premature_closes + expired_closes <= 3) {
+                        common.logStderr(io, "[idle_probe] build={s} stage={s} sock={d} reuse failed ({s}): gap_ms={d:.2} idle_limit_ms={d} classification={s}\n", .{
+                            target.name,
+                            stage.name,
+                            idx,
+                            res.fail_detail,
+                            gap_ms,
+                            driver.cfg.idle_ms,
+                            if (is_expired) "expected_idle_expiration" else "premature_close",
+                        });
+                    }
+                    // Reconnect so subsequent stages still measure requested peer count accurately
+                    // while retaining this stage's recorded reuse failure.
+                    c.close();
+                    if (common.HttpConn.connect(io, srv.port, &bufs[idx])) |new_c| {
+                        c.* = new_c;
+                        _ = c.sendAndReceive(req_healthz_ka, null, .{ .exact = "{\"status\":\"ok\"}" }, false, 5000, null, 0);
+                    } else |_| {}
                 }
-                if (premature_closes + expired_closes <= 3) {
-                    common.logStderr(io, "[idle_probe] build={s} stage={s} sock={d} reuse failed ({s}): gap_ms={d:.2} idle_limit_ms={d} classification={s}\n", .{
-                        target.name,
-                        stage.name,
-                        idx,
-                        res.fail_detail,
-                        gap_ms,
-                        driver.cfg.idle_ms,
-                        if (is_expired) "expected_idle_expiration" else "premature_close",
-                    });
-                }
-                // Reconnect so subsequent stages still measure requested peer count accurately
-                // while retaining this stage's recorded reuse failure.
-                c.close();
-                if (common.HttpConn.connect(io, srv.port, &bufs[idx])) |new_c| {
-                    c.* = new_c;
-                    _ = c.sendAndReceive(req_healthz_ka, null, .{ .exact = "{\"status\":\"ok\"}" }, false, 5000, null, 0);
-                } else |_| {}
             }
         }
-
         const stage_end = Io.Timestamp.now(io, .awake);
         const after_srv = common.readProcStat(io, gpa, srv.pid);
         const after_cli = common.readSelfCpuUs();
         const elapsed_ms = @as(f64, @floatFromInt(@max(@as(i96, 1), stage_start.durationTo(stage_end).toNanoseconds()))) / 1_000_000.0;
         const srv_cpu_us = after_srv.cpu_us -| before_srv.cpu_us;
-        const reuse_ok = (reused == open_count and errs.total() == 0);
+        const reuse_ok = open_count == stage.peers and reused == open_count * rounds and errs.total() == 0 and
+            !lat.lost_samples and lat.count == reused;
 
         driver.emitPhase(target, .{
             .revision = driver.revision,
@@ -1084,6 +1166,10 @@ fn runIdleProbeForTarget(driver: *Driver, target: BuildTarget, pair_id: usize) v
             .scheduler = target.scheduler,
             .workload = "idle_probe",
             .phase = stage.name,
+            .idle_rounds = rounds,
+            .idle_wait_ms = driver.cfg.idle_wait_ms,
+            .idle_timeout_ms = driver.cfg.idle_ms,
+            .connection_limit = srv.connection_limit,
             .seed = driver.cfg.seed,
             .paired_run_id = pair_id,
             .clients = 1,
@@ -2113,7 +2199,7 @@ fn emitSummariesAndTables(driver: *Driver, suites: SuiteFlags, base_name: []cons
     }
 
     // Compact summary of any additional suites run (mixed, sweep, offered, edge).
-    if (suites.mixed or suites.sweep or suites.offered or suites.edge or suites.json or suites.traffic or suites.startup) {
+    if (suites.mixed or suites.sweep or suites.workers or suites.offered or suites.edge or suites.json or suites.traffic or suites.startup) {
         common.logStderr(io, "\n### Additional suites summary\n\n", .{});
         common.logStderr(io, "| Workload | Phase | {s} RPS -> cand | {s} CPU us/req -> cand | {s} p99 us -> cand | cand RSS KiB | Status |\n", .{ base_name, base_name, base_name });
         common.logStderr(io, "| --- | --- | ---: | ---: | ---: | ---: | --- |\n", .{});
@@ -2167,6 +2253,8 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
     if (subcommand) _ = args.next();
 
     var cfg = Config{};
+    var has_worker_limit = false;
+    var has_scheduler = false;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--httpz-bin")) {
             cfg.httpz_bin = try nextArg(&args, arg);
@@ -2177,9 +2265,15 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
         } else if (std.mem.eql(u8, arg, "--candidate-mode")) {
             cfg.candidate_mode = try nextArg(&args, arg);
         } else if (std.mem.eql(u8, arg, "--candidate-scheduler")) {
+            has_scheduler = true;
             cfg.candidate_scheduler = try nextArg(&args, arg);
         } else if (std.mem.eql(u8, arg, "--candidate-workers")) {
+            has_worker_limit = true;
             cfg.candidate_workers = try std.fmt.parseInt(usize, try nextArg(&args, arg), 10);
+        } else if (std.mem.eql(u8, arg, "--worker-sweep")) {
+            cfg.worker_sweep = try nextArg(&args, arg);
+        } else if (std.mem.eql(u8, arg, "--idle-samples")) {
+            cfg.idle_samples = try std.fmt.parseUnsigned(usize, try nextArg(&args, arg), 10);
         } else if (std.mem.eql(u8, arg, "--candidate-hot-wait-ms")) {
             cfg.candidate_hot_wait_ms = try std.fmt.parseInt(u32, try nextArg(&args, arg), 10);
             if (cfg.candidate_hot_wait_ms.? > 2) return error.InvalidArgument;
@@ -2279,11 +2373,19 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
 
     if (cfg.pairs == 0 or cfg.pairs > 1000 or cfg.offered_clients == 0 or cfg.offered_clients > 1024 or
         cfg.duration_ms > 86_400_000 or cfg.stream_duration_ms > 86_400_000 or
-        !(suites.json or suites.traffic or suites.core or suites.idle or suites.sweep or suites.mixed or suites.offered or suites.edge or suites.startup or suites.streaming or suites.uploads or suites.downloads))
+        !(suites.workers or suites.json or suites.traffic or suites.core or suites.idle or suites.sweep or suites.mixed or suites.offered or suites.edge or suites.startup or suites.streaming or suites.uploads or suites.downloads))
         return error.InvalidArgument;
     if (cfg.active_clients) |n| {
-        if (n == 0 or n > 512 or !(suites.json or suites.traffic)) return error.InvalidArgument;
+        if (n == 0 or n > 512 or !(suites.workers or suites.json or suites.traffic)) return error.InvalidArgument;
     }
+    if (cfg.idle_samples) |n| if (!suites.idle or n < 101 or n > 4096) return error.InvalidArgument;
+    if (suites.idle and (cfg.idle_max_peers == 0 or cfg.idle_max_peers > 65536)) return error.InvalidArgument;
+    if (cfg.worker_sweep != null and !suites.workers) return error.InvalidArgument;
+    if (suites.workers) {
+        if (has_worker_limit or (has_scheduler and !std.mem.eql(u8, cfg.candidate_scheduler, "epoll"))) return error.InvalidArgument;
+        cfg.candidate_scheduler = "epoll";
+    }
+    const worker_grid = WorkerSweep.parse(cfg.worker_sweep orelse "auto,1,2,4,8,16") catch return error.InvalidArgument;
     if (cfg.startup_samples != null and !suites.startup and !suites.edge) return error.InvalidArgument;
     if (suites.downloads) {
         cfg.matched_downloads = true;
@@ -2396,6 +2498,7 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
             if (suites.traffic) runActiveSuite(&driver, target, pair_id, true);
             if (suites.idle) runIdleProbeForTarget(&driver, target, pair_id);
             if (suites.sweep) runSweepSuiteForTarget(&driver, target, pair_id);
+            if (suites.workers) worker_grid.run(&driver, target, pair_id);
             if (suites.mixed) runMixedSuiteForTarget(&driver, target, pair_id);
             if (suites.offered) runOfferedSuiteForTarget(&driver, target, pair_id);
             if (suites.startup or suites.edge) runStartup(&driver, target, pair_id);

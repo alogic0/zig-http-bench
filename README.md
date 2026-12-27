@@ -271,6 +271,10 @@ than 101 observations per stage are inconclusive.
 For a separate diagnostic run, use `--metrics 1` and open the HTML report.
 The server timings table shows counts, means and maxima for the ready
 queue, worker handoff, handler and socket operations when available.
+Fixtures that expose `ready_queue_log2_us` and `handler_log2_us` also
+show the p99 range from the corresponding 32-bucket histogram. The
+first bucket covers times below one microsecond. Each successive
+bucket doubles the upper bound, and the last includes all larger values.
 Snapshots are cumulative since fixture startup and can include warmup,
 prior phases and the metrics request itself. Times overlap and include
 blocking I/O. Instrumentation adds work, so leave it off for release tests.

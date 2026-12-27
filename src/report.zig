@@ -11,6 +11,11 @@ const Writer = Io.Writer;
 const Allocator = std.mem.Allocator;
 const Text = []const u8;
 const Ratio = common.RatioStats;
+const Percentiles = struct {
+    p50: u64 = 0,
+    p99: u64,
+    count: u64 = 0,
+};
 
 fn eq(a: Text, b: Text) bool {
     return std.mem.eql(u8, a, b);
@@ -91,7 +96,7 @@ const Phase = struct {
     order_index: ?usize = null,
     successes: u64,
     rps: f64,
-    latency_us: struct { p50: u64 = 0, p99: u64, count: u64 = 0 },
+    latency_us: Percentiles,
     startup: ?startup.Metadata = null,
     reused_requests: u64 = 0,
     ok: bool,
@@ -113,6 +118,10 @@ const Phase = struct {
     elapsed_ms: f64 = 0,
     offered_rps: u64 = 0,
     scheduled_requests: u64 = 0,
+    capacity_rps: ?u64 = null,
+    missed_arrivals: ?u64 = null,
+    schedule_delay_us: ?Percentiles = null,
+    request_latency_us: ?Percentiles = null,
     cpu_us_per_req: ?f64 = null,
     rss_kib: ?u64 = null,
     threads: ?usize = null,
@@ -138,7 +147,20 @@ const Phase = struct {
         return count;
     }
 
+    fn isRate(p: *const Phase) bool {
+        return p.paired == null and eq(p.workload, "rate_json") and !eq(p.phase, "warmup");
+    }
+
     fn healthy(p: Phase) bool {
+        if (p.isRate()) {
+            const scheduled = @import("worker.zig").Offered.count(p.offered_rps, p.measurement_ms orelse return false) catch return false;
+            var buf: [32]u8 = undefined;
+            const expected = std.fmt.bufPrint(&buf, "rps_{d}", .{p.offered_rps}) catch return false;
+            if (!eq(expected, p.phase) or p.clients == 0 or p.capacity_rps == 0 or
+                p.scheduled_requests != scheduled or p.attempts != scheduled or p.missed_arrivals != 0 or
+                p.latency_us.count != scheduled or p.schedule_delay_us == null or p.request_latency_us == null or
+                p.schedule_delay_us.?.count != scheduled or p.request_latency_us.?.count != scheduled) return false;
+        }
         if (p.app) |counts| {
             if (!eq(p.workload, "app") or p.traffic != null or !counts.complete(p.successes)) return false;
         } else if (p.paired == null and eq(p.workload, "app")) return false;
@@ -422,6 +444,8 @@ const TimingRecord = struct {
         socket_write_count: ?u64 = null,
         socket_write_total_ns: ?u64 = null,
         socket_write_max_ns: ?u64 = null,
+        ready_queue_log2_us: ?[32]u64 = null,
+        handler_log2_us: ?[32]u64 = null,
     },
 
     fn valid(r: TimingRecord) bool {
@@ -437,6 +461,7 @@ const TimingRecord = struct {
 };
 
 const Data = struct {
+    rates: std.ArrayList(RateRow) = .empty,
     timings: std.ArrayList(TimingRecord) = .empty,
     phases: std.ArrayList(Phase) = .empty,
     comparisons: std.ArrayList(Comparison) = .empty,
@@ -685,6 +710,7 @@ const Data = struct {
             if (d.builds.count() > 1 and !s.covered) d.gap = "Missing comparison summaries";
             if (!s.complete(s.ids.count())) d.gap = "Missing or duplicate run IDs";
         }
+        try collectRates(a, &d);
         return d;
     }
 
@@ -742,8 +768,16 @@ pub fn check(io: Io, gpa: Allocator, args: []const Text) !void {
     }
     if (data.invalid_line != 0) try w.print("Invalid NDJSON record on line {d}\n", .{data.invalid_line});
     if (data.gap) |reason| try w.print("{s}\n", .{reason});
+    for (data.rates.items) |row| {
+        try w.print("{s} offered {d} req/s, achieved {d:.0}, p99 µs scheduled {d:.1}, delay {d:.1}, request {d:.1}, missed {d} · {s}\n", .{
+            row.build, row.rate, row.achieved, row.scheduled, row.delay, row.request, row.missed, row.status,
+        });
+    }
     for (data.phases.items) |p| {
-        if (!p.healthy()) try w.print("Failed {s} {s}/{s} run {d} ({d} errors)\n", .{ p.build, p.workload, p.phase, p.paired_run_id, p.errors() });
+        if (p.healthy()) continue;
+        try w.print("Failed {s} {s}/{s} run {d} ({d} errors", .{ p.build, p.workload, p.phase, p.paired_run_id, p.errors() });
+        if (p.missed_arrivals) |missed| try w.print(", {d} missed of {d} scheduled", .{ missed, p.scheduled_requests });
+        try w.writeAll(")\n");
     }
     for (data.comparisons.items) |row| {
         if (row.verdict == .observed or row.verdict == .unsupported) continue;
@@ -924,6 +958,9 @@ fn renderPhases(w: *Writer, d: *const Data, collapse: bool) !void {
             try escape(w, p.scheduler);
         }
         if (p.offered_rps != 0) try w.print(" · {d} req/s offered", .{p.offered_rps});
+        if (p.schedule_delay_us) |delay| try w.print(" · start delay p99 {d} µs", .{delay.p99});
+        if (p.request_latency_us) |req| try w.print(" · request p99 {d} µs", .{req.p99});
+        if (p.missed_arrivals) |missed| try w.print(" · {d} missed arrivals", .{missed});
         if (p.idle_rounds) |rounds| try w.print(" · {d} idle peers × {d} rounds · {d} reuse samples · {d} ms wait", .{ p.idle_peers, rounds, p.reused_requests, p.idle_wait_ms orelse 0 });
         if (p.configured_workers) |workers| if (eq(p.scheduler, "epoll")) {
             if (workers == 0) try w.writeAll(" · automatic pool") else try w.print(" · {d} workers", .{workers});
@@ -1024,7 +1061,8 @@ fn renderTimings(w: *Writer, records: []const TimingRecord) !void {
         \\<section><h2>Server timings</h2>
         \\<p>Each snapshot covers the fixture since launch, including warmup and earlier phases.
         \\Wall times include blocked I/O. Handler time can overlap socket operations.
-        \\A dispatch uses either queue or handoff. A dash means no timing samples.</p>
+        \\A dispatch uses either queue or handoff. A dash means no timing samples.
+        \\Where available, p99 is shown as a histogram bucket range. Snapshots read each bucket separately.</p>
         \\<div class="table" tabindex="0" role="region" aria-label="Cumulative server timings">
         \\<table><thead><tr><th>Workload</th><th>Run ID</th><th>Ready queue</th><th>Worker handoff</th>
         \\<th>Handler</th><th>Socket read</th><th>Socket write</th></tr></thead><tbody>
@@ -1038,7 +1076,11 @@ fn renderTimings(w: *Writer, records: []const TimingRecord) !void {
             if (n > 0) {
                 const us = @as(f64, @floatFromInt(@field(r.metrics, name ++ "_total_ns").?)) / @as(f64, @floatFromInt(n)) / 1000;
                 const max = @as(f64, @floatFromInt(@field(r.metrics, name ++ "_max_ns").?)) / 1000;
-                try w.print("<td>{d:.3} µs mean<small>{d:.3} µs max · {d} calls</small></td>", .{ us, max, n });
+                try w.print("<td>{d:.3} µs mean<small>{d:.3} µs max · {d} calls</small>", .{ us, max, n });
+                if (comptime @hasField(@TypeOf(r.metrics), name ++ "_log2_us")) {
+                    if (@field(r.metrics, name ++ "_log2_us")) |bins| try histogramP99(w, &bins);
+                }
+                try w.writeAll("</td>");
             } else try w.writeAll("<td>—</td>");
         }
         try w.writeAll("</tr>");
@@ -1109,6 +1151,7 @@ fn render(w: *Writer, d: *const Data) !void {
         try comparisonEnd(w);
     }
     if (has_soak) try renderSoak(w, d);
+    try renderRates(w, d.rates.items);
     try renderTimings(w, d.timings.items);
     if (has_phases) try renderPhases(w, d, comparison and d.gap == null and d.failed_phases == 0);
     try w.writeAll(template[split + marker.len ..]);
@@ -1655,4 +1698,188 @@ test "socket timing reports use cumulative operation counts and tolerate older f
     var out: Writer.Allocating = .init(a);
     try renderTimings(&out.writer, d.timings.items);
     try t.expect(std.mem.indexOf(u8, out.written(), "1.500 µs mean<small>2.000 µs max · 2 calls") != null);
+}
+fn histogramP99(w: *Writer, bins: *const [32]u64) !void {
+    var total: u128 = 0;
+    for (bins) |n| total += n;
+    if (total == 0) return;
+    var cumulative: u128 = 0;
+    for (bins, 0..) |n, i| {
+        cumulative += n;
+        if (cumulative * 100 < total * 99) continue;
+        if (i == 0) return w.writeAll("<small>p99 &lt;1 µs</small>");
+        const low = @as(u64, 1) << @intCast(i - 1);
+        if (i == bins.len - 1) return w.print("<small>p99 ≥{d} µs</small>", .{low});
+        try w.print("<small>p99 {d}–&lt;{d} µs</small>", .{ low, low * 2 });
+        return;
+    }
+}
+
+const RateRow = struct {
+    build: Text,
+    rate: u64,
+    n: usize,
+    achieved: f64,
+    scheduled: f64,
+    delay: f64,
+    request: f64,
+    missed: u128 = 0,
+    status: Text = "Complete",
+
+    fn before(_: void, a: *const Phase, b: *const Phase) bool {
+        if (!eq(a.build, b.build)) return std.mem.lessThan(u8, a.build, b.build);
+        return a.offered_rps < b.offered_rps;
+    }
+
+    fn median(scratch: []f64, phases: []const *const Phase, comptime field: enum { rps, scheduled, delay, request }) f64 {
+        const values = scratch[0..phases.len];
+        for (values, phases) |*value, p| value.* = switch (field) {
+            .rps => p.rps,
+            .scheduled => @floatFromInt(p.latency_us.p99),
+            .delay => if (p.schedule_delay_us) |s| @floatFromInt(s.p99) else 0,
+            .request => if (p.request_latency_us) |s| @floatFromInt(s.p99) else 0,
+        };
+        std.mem.sort(f64, values, {}, std.sort.asc(f64));
+        return (values[(values.len - 1) / 2] + values[values.len / 2]) / 2;
+    }
+};
+
+fn collectRates(a: Allocator, d: *Data) !void {
+    var rates: std.ArrayList(*const Phase) = .empty;
+    for (d.phases.items) |*p| if (p.isRate()) {
+        try rates.append(a, p);
+    };
+    if (rates.items.len == 0) return;
+    std.mem.sort(*const Phase, rates.items, {}, RateRow.before);
+    const scratch = try a.alloc(f64, rates.items.len);
+    var start: usize = 0;
+    var low: ?f64 = null;
+    var blocked = false;
+    while (start < rates.items.len) {
+        const first = rates.items[start];
+        if (start == 0 or !eq(first.build, rates.items[start - 1].build)) {
+            low = null;
+            blocked = false;
+        }
+        var end = start + 1;
+        while (end < rates.items.len and eq(rates.items[end].build, first.build) and rates.items[end].offered_rps == first.offered_rps) end += 1;
+        const group = rates.items[start..end];
+        var row = RateRow{
+            .build = first.build,
+            .rate = first.offered_rps,
+            .n = group.len,
+            .achieved = RateRow.median(scratch, group, .rps),
+            .scheduled = RateRow.median(scratch, group, .scheduled),
+            .delay = RateRow.median(scratch, group, .delay),
+            .request = RateRow.median(scratch, group, .request),
+        };
+        var failed = false;
+        var limited = false;
+        var sparse = group.len < 2;
+        for (group) |p| {
+            row.missed += p.missed_arrivals orelse 0;
+            failed = failed or !p.healthy();
+            limited = limited or p.saturation.limited();
+            sparse = sparse or p.latency_us.count < 101;
+            if (p.clients != rates.items[0].clients or p.measurement_ms != rates.items[0].measurement_ms or
+                p.capacity_rps != rates.items[0].capacity_rps) d.gap = "Inconsistent rate sweep settings";
+        }
+        if (failed or limited or sparse or d.gap != null or d.invalid_line != 0) {
+            row.status = if (failed) "Incomplete load" else if (limited) "Generator limited" else "Insufficient data";
+            blocked = true;
+        } else if (!blocked) {
+            if (low == null) low = row.request;
+            if (low.? > 0 and row.request >= low.? * 2) {
+                row.status = "Request p99 doubled";
+                blocked = true;
+            }
+        } else row.status = "Complete, unassessed";
+        try d.rates.append(a, row);
+        start = end;
+    }
+}
+
+fn renderRates(w: *Writer, rows: []const RateRow) !void {
+    if (rows.len == 0) return;
+    try w.writeAll(
+        \\<section><h2>Offered load</h2>
+        \\<p>Medians across runs. Scheduled p99 includes start delay. Request p99 starts at the actual attempt.
+        \\Delay can reflect generator scheduling or a busy connection. Percentiles are independent.
+        \\The first doubling of request p99 relative to the lowest rate is a diagnostic, not a verdict.
+        \\Detection stops at missing load, generator limits, fewer than two runs or fewer than 101 samples per run.</p>
+        \\<div class="table" tabindex="0" role="region" aria-label="Offered load">
+        \\<table><thead><tr><th>Build</th><th>Runs</th><th>Offered/s</th><th>Achieved/s</th><th>Scheduled p99 · µs</th>
+        \\<th>Delay p99 · µs</th><th>Request p99 · µs</th><th>Missed</th><th>Observation</th></tr></thead><tbody>
+    );
+    for (rows) |row| {
+        try w.writeAll("<tr><th scope='row'>");
+        try escape(w, row.build);
+        try w.print("</th><td>{d}</td><td>{d}</td><td>{d:.0}</td><td>{d:.1}</td><td>{d:.1}</td><td>{d:.1}</td><td>{d}</td><td>{s}</td></tr>", .{
+            row.n, row.rate, row.achieved, row.scheduled, row.delay, row.request, row.missed, row.status,
+        });
+    }
+    try w.writeAll("</tbody></table></div></section>");
+}
+
+test "rate sweeps separate start delay from request time and qualify a doubling" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: Writer.Allocating = .init(a);
+    var sample = good_phase;
+    sample.workload = "rate_json";
+    sample.clients = 8;
+    sample.measurement_ms = 1000;
+    for ([_]u64{ 2000, 1000, 3000 }, [_]Text{ "rps_2000", "rps_1000", "rps_3000" }) |rate, label| {
+        sample.phase = label;
+        sample.offered_rps = rate;
+        sample.successes = rate;
+        sample.scheduled_requests = rate;
+        sample.attempts = @intCast(rate);
+        sample.missed_arrivals = 0;
+        sample.rps = @floatFromInt(rate);
+        sample.latency_us = .{ .p99 = 550, .count = rate };
+        sample.schedule_delay_us = .{ .p99 = 500, .count = rate };
+        for (0..2) |i| {
+            sample.paired_run_id = i;
+            sample.request_latency_us = .{ .p99 = rate / 100 + i * (rate / 1000), .count = rate };
+            try record(&buf.writer, sample);
+        }
+    }
+    const d = try Data.analyze(a, buf.written(), .{});
+    try d.enforce(false);
+    try t.expectEqual(3, d.rates.items.len);
+    try t.expectEqual(1000, d.rates.items[0].rate);
+    try t.expectEqual(10.5, d.rates.items[0].request);
+    try t.expectEqualStrings("Request p99 doubled", d.rates.items[1].status);
+    try t.expectEqualStrings("Complete, unassessed", d.rates.items[2].status);
+    var html: Writer.Allocating = .init(a);
+    try render(&html.writer, &d);
+    try t.expect(std.mem.indexOf(u8, html.written(), "Delay p99") != null);
+    sample.attempts = 2999;
+    try t.expect(!sample.healthy());
+    sample.attempts = 3000;
+    sample.missed_arrivals = 1;
+    try t.expect(!sample.healthy());
+    sample.missed_arrivals = 0;
+    sample.schedule_delay_us.?.count -= 1;
+    try t.expect(!sample.healthy());
+    sample.schedule_delay_us = null;
+    try t.expect(!sample.healthy());
+}
+
+test "histogram p99 uses the nearest rank, including the first and overflow buckets" {
+    var out: Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var bins: [32]u64 = @splat(0);
+    try histogramP99(&out.writer, &bins);
+    try t.expectEqual(0, out.written().len);
+    bins[0] = 99;
+    bins[31] = 1;
+    try histogramP99(&out.writer, &bins);
+    bins[4] = 1;
+    try histogramP99(&out.writer, &bins);
+    bins[31] += 1;
+    try histogramP99(&out.writer, &bins);
+    try t.expectEqualStrings("<small>p99 &lt;1 µs</small><small>p99 8–&lt;16 µs</small><small>p99 ≥1073741824 µs</small>", out.written());
 }

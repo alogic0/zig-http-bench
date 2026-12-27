@@ -124,6 +124,7 @@ const Phase = struct {
     streaming: bool = false,
     upload: ?uploads.Metadata = null,
     traffic: ?@import("worker.zig").Traffic = null,
+    app: ?@import("worker.zig").App = null,
     download: ?downloads.Metadata = null,
     saturation: host.Saturation = .{},
     client_cpus: ?Text = null,
@@ -138,6 +139,9 @@ const Phase = struct {
     }
 
     fn healthy(p: Phase) bool {
+        if (p.app) |counts| {
+            if (!eq(p.workload, "app") or p.traffic != null or !counts.complete(p.successes)) return false;
+        } else if (p.paired == null and eq(p.workload, "app")) return false;
         if (p.idle_rounds) |rounds| {
             if (!eq(p.workload, "idle_probe") or p.idle_peers == 0 or rounds == 0 or p.idle_wait_ms == null or
                 @as(u128, rounds) * p.idle_peers != p.reused_requests or p.reused_requests != p.latency_us.count or
@@ -811,6 +815,7 @@ fn renderPhases(w: *Writer, d: *const Data, collapse: bool) !void {
             if (workers == 0) try w.writeAll(" · automatic pool") else try w.print(" · {d} workers", .{workers});
         };
         if (p.traffic) |v| try w.print(" · {d} JSON · {d} echo · {d} upload · {d} download", .{ v.json, v.echo, v.multipart, v.download });
+        if (p.app) |v| try w.print(" · {d} account · {d} JSON POST · {d} multipart · {d} HTML · {d} CSS · {d} JS", .{ v.account, v.json_post, v.multipart, v.html, v.css, v.js });
         if (p.startup) |meta| {
             try w.print(" · {d} independent starts · rate excludes process launch", .{meta.samples});
             if (eq(p.workload, startup.first)) {

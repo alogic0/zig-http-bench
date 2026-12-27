@@ -19,7 +19,63 @@ pub const WorkloadSpec = struct {
     is_head: bool = false,
     /// Four checked keep-alive requests in the order given by Traffic.Kind.
     traffic: ?*const [4]WorkloadSpec = null,
+    /// Six web routes in App.Kind order. Every request checks its entire body.
+    app: ?*const [6]WorkloadSpec = null,
 };
+
+fn completeCounts(counts: anytype, successes: u64) bool {
+    var total: u128 = 0;
+    inline for (@typeInfo(@TypeOf(counts)).@"struct".field_names) |field| {
+        if (@field(counts, field) == 0) return false;
+        total += @field(counts, field);
+    }
+    return total == successes;
+}
+
+pub const App = struct {
+    account: u64 = 0,
+    json_post: u64 = 0,
+    multipart: u64 = 0,
+    html: u64 = 0,
+    css: u64 = 0,
+    js: u64 = 0,
+
+    pub const Kind = enum { account, json_post, multipart, html, css, js };
+
+    pub fn kind(worker: usize, index: usize) Kind {
+        const cycle = [_]Kind{ .html, .css, .js, .account, .json_post, .account, .multipart, .account, .json_post, .account };
+        // Stagger clients by a stride coprime to the cycle length.
+        return cycle[(worker * 7 +% index) % cycle.len];
+    }
+
+    pub fn record(self: *App, k: Kind) void {
+        switch (k) {
+            inline else => |key| @field(self, @tagName(key)) += 1,
+        }
+    }
+
+    pub fn add(self: *App, other: App) void {
+        inline for (@typeInfo(App).@"struct".field_names) |field| @field(self, field) += @field(other, field);
+    }
+
+    pub fn complete(self: App, successes: u64) bool {
+        return completeCounts(self, successes);
+    }
+};
+
+test "app warmup visits all routes in the same proportions from every client offset" {
+    var all: App = .{};
+    for (0..10) |i| {
+        var counts: App = .{};
+        for (0..20) |j| counts.record(App.kind(i, j));
+        try std.testing.expectEqual(App{ .account = 8, .json_post = 4, .multipart = 2, .html = 2, .css = 2, .js = 2 }, counts);
+        all.add(counts);
+    }
+    try std.testing.expect(all.complete(200));
+    try std.testing.expect(!all.complete(201));
+    all.js = 0;
+    try std.testing.expect(!all.complete(180));
+}
 
 pub const Traffic = struct {
     json: u64 = 0,
@@ -50,12 +106,7 @@ pub const Traffic = struct {
     }
 
     pub fn complete(self: Traffic, successes: u64) bool {
-        var total: u128 = 0;
-        inline for (@typeInfo(Traffic).@"struct".field_names) |field| {
-            if (@field(self, field) == 0) return false;
-            total += @field(self, field);
-        }
-        return total == successes;
+        return completeCounts(self, successes);
     }
 };
 
@@ -125,6 +176,7 @@ pub const WorkerConfig = struct {
     // outputs
     successes: u64 = 0,
     traffic: Traffic = .{},
+    app: App = .{},
     attempts: usize = 0,
     reused_requests: u64 = 0,
     bytes: u64 = 0,
@@ -181,7 +233,13 @@ pub const WorkerConfig = struct {
                 }
             }
             const kind = if (self.spec.traffic != null) Traffic.kind(self.worker_index, req_idx) else .json;
-            const spec = if (self.spec.traffic) |routes| &routes[@backingInt(kind)] else &self.spec;
+            const app_kind = if (self.spec.app != null) App.kind(self.worker_index, req_idx) else .account;
+            const spec = if (self.spec.traffic) |routes|
+                &routes[@backingInt(kind)]
+            else if (self.spec.app) |routes|
+                &routes[@backingInt(app_kind)]
+            else
+                &self.spec;
             req_idx += 1;
 
             self.attempts += 1;
@@ -225,6 +283,7 @@ pub const WorkerConfig = struct {
             if (res.ok) {
                 self.successes += 1;
                 if (self.spec.traffic != null) self.traffic.record(kind);
+                if (self.spec.app != null) self.app.record(app_kind);
                 if (res.reused) self.reused_requests += 1;
                 self.bytes += res.bytes;
                 self.lat.record(self.gpa, res.total_us);

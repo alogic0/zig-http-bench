@@ -38,6 +38,9 @@ fn commandHelp(cmd: Text) !Text {
     \\  --max-p99-ratio N   Maximum candidate/baseline p99 (default 1.10)
     \\  --max-cpu-ratio N   Optional maximum CPU per successful request ratio
     \\  --max-rss-ratio N   Optional maximum sampled resident memory ratio
+    \\  --min-pairs N       Minimum valid pairs per comparison (default 2)
+    \\  --min-p99-samples N Require this many observations in every measured phase
+    \\  --release-goals     Apply the 0.5.0 JSON, mixed and high concurrency goals vs httpz
     \\  --strict            Fail on inconclusive comparisons too
     \\Single-target runs are checked for correctness. Paired runs use 95% intervals.
     \\
@@ -55,8 +58,11 @@ fn commandHelp(cmd: Text) !Text {
     if (eq(cmd, "bench")) return
     \\zig-http-bench bench --candidate-bin FIXTURE [options]
     \\  --baseline-bin FIXTURE  --httpz-bin FIXTURE  --revision LABEL
-    \\  --suite core,json,traffic,idle,sweep,mixed,offered,edge,startup,streaming,uploads,downloads
-    \\  --active-clients N  1..512 concurrent clients for json and traffic (default 8)
+    \\  --suite core,json,traffic,app,idle,sweep,workers,mixed,offered,edge,startup,streaming,uploads,downloads
+    \\  --active-clients N  1..512 concurrent clients for json, traffic, app and workers (default 8)
+    \\  --worker-sweep LIST Epoll candidate limits for workers (default auto,1,2,4,8,16)
+    \\  --idle-samples N    Minimum reuse observations per idle stage, 101..4096 (default 256)
+    \\  app requires web fixtures with account, JSON POST, multipart and static routes
     \\  --startup-samples N     Independent starts per build/pair, 101 to 4096 (default 128)
     \\                          Enabled by startup and edge, 101 starts with --quick
     \\  --sweep-max 128|256|512  --client-cpus LIST  --server-cpus LIST

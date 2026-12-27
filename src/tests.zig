@@ -110,6 +110,11 @@ test "CLI exercises real sockets, request pacing, reports, failure exits and pri
     var future = try t.io.concurrent(serve, .{&server});
     defer future.cancel(t.io);
     const url = try a.print("http://127.0.0.1:{d}/echo?q=one", .{server.socket.address.getPort()});
+    const verify_file = &.{ cli, "run", "--url", url, "--clients", "1", "--requests", "1", "--expect-status", "404", "--expect-body-file", "secret-test-token.bin" };
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "secret-test-token.bin", .data = "missing" });
+    _ = try invoke(a, tmp.dir, verify_file, 0);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "secret-test-token.bin", .data = "missinG" });
+    _ = try invoke(a, tmp.dir, verify_file, 1);
     const result = try invoke(a, tmp.dir, &.{ cli, "run", "--url", url, "--baseline", url, "--pairs", "2", "--clients", "1", "--requests", "5", "--rate", "200", "--header", "Authorization: Bearer secret-test-token", "--body", "test", "--expect-status", "201", "--expect-body", "ok" }, 0);
     var lines = std.mem.tokenizeScalar(u8, result, '\n');
     for (0..4) |_| {

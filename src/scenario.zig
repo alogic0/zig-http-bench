@@ -32,6 +32,7 @@ pub const help =
     \\  --body-file FILE          Send file bytes instead, up to 16 MiB
     \\  --expect-status N         Required final status, default 200
     \\  --expect-body TEXT        Match exact response bytes
+    \\  --expect-body-file FILE   Match response against a binary file, up to 16 MiB
     \\  --clients N               Concurrent clients, 1 to 1024, default 8
     \\  --duration-ms N           Measurement time, default 2000
     \\  --requests N              Exact total requests instead of duration
@@ -96,8 +97,10 @@ pub fn describeError(err: anyerror) Text {
         error.ConflictingKeepAlive => "Choose either --keep-alive or --no-keep-alive.",
         error.ScenarioOptionConflict => "Use only global options alongside --scenario.",
         error.ConflictingBody => "Choose either --body or --body-file.",
+        error.ConflictingExpectedBody => "Choose either --expect-body or --expect-body-file.",
         error.ScenarioReadFailed => "Cannot read the scenario file.",
         error.BodyReadFailed => "Cannot read the request body file.",
+        error.ExpectedBodyReadFailed => "Cannot read the expected response file.",
         error.ScenarioFileTooLarge => "A scenario file can contain at most 1 MiB.",
         error.BodyTooLarge => "Request and expected response bodies are limited to 16 MiB each.",
         error.InvalidScenarioJson => "Malformed JSON in the scenario file.",
@@ -212,6 +215,7 @@ const Flag = enum {
     body,
     @"body-file",
     @"expect-body",
+    @"expect-body-file",
     @"expect-status",
     clients,
     @"duration-ms",
@@ -234,9 +238,13 @@ fn parseSeed(value: Text) !u64 {
     return std.fmt.parseUnsigned(u64, value[2..], 16) catch error.InvalidSeed;
 }
 
-fn readFile(io: Io, arena: Allocator, path: Text, comptime kind: enum { document, body }) !Text {
+fn readFile(io: Io, arena: Allocator, path: Text, comptime kind: enum { document, body, expected }) !Text {
     const max = if (kind == .document) max_document else max_body;
-    const failure = if (kind == .document) error.ScenarioReadFailed else error.BodyReadFailed;
+    const failure = switch (kind) {
+        .document => error.ScenarioReadFailed,
+        .body => error.BodyReadFailed,
+        .expected => error.ExpectedBodyReadFailed,
+    };
     if (path.len == 0 or std.mem.findScalar(u8, path, 0) != null) return failure;
     return Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max + 1)) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => return err,
@@ -260,6 +268,7 @@ pub fn parse(io: Io, arena: Allocator, args: []const Text) !Config {
     var one: Input = .{};
     var file: ?Text = null;
     var body_file: ?Text = null;
+    var expected_file: ?Text = null;
     var single = false;
     var headers: std.ArrayList(Text) = .empty;
     var seen: std.EnumSet(Flag) = .empty;
@@ -306,6 +315,7 @@ pub fn parse(io: Io, arena: Allocator, args: []const Text) !Config {
                     .body => one.body = value,
                     .@"body-file" => body_file = value,
                     .@"expect-body" => one.expect_body = value,
+                    .@"expect-body-file" => expected_file = value,
                     .@"expect-status" => one.expect_status = try number(u16, value, error.InvalidStatus),
                     .clients => one.clients = try number(usize, value, error.InvalidClients),
                     .@"duration-ms" => one.duration_ms = try number(u64, value, error.InvalidDuration),
@@ -320,6 +330,7 @@ pub fn parse(io: Io, arena: Allocator, args: []const Text) !Config {
     }
     if (file != null and single) return error.ScenarioOptionConflict;
     if (body_file != null and one.body != null) return error.ConflictingBody;
+    if (expected_file != null and one.expect_body != null) return error.ConflictingExpectedBody;
     const document = if (file) |path| try loadDocument(io, arena, path) else Document{};
     const url = cli.url orelse document.url orelse return error.MissingUrl;
     try validateUrl(url);
@@ -339,6 +350,7 @@ pub fn parse(io: Io, arena: Allocator, args: []const Text) !Config {
 
     one.headers.items = headers.items;
     if (body_file) |path| one.body = try readFile(io, arena, path, .body);
+    if (expected_file) |path| one.expect_body = try readFile(io, arena, path, .expected);
     const inputs: []const Input = if (file == null) &.{one} else document.scenarios.items;
     if (inputs.len == 0) return error.NoScenarios;
     const scenarios = try arena.alloc(Scenario, inputs.len);
@@ -587,6 +599,25 @@ test "send exact body file bytes and preserve repeated headers" {
     try t.expectEqualStrings("X-Test: 2", s.headers[1]);
     try t.expectEqualStrings("--ok", s.expect_body.?);
     try t.expectEqual(201, s.expect_status);
+}
+
+test "read binary expectations before connecting and keep file access on the CLI" {
+    const t = std.testing;
+    var memory = std.heap.ArenaAllocator.init(t.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const payload = "\x00\xff\r\nbinary";
+    const path = try std.fs.path.join(arena, &.{ t.TmpDir.parent_dir_path, &tmp.sub_path, "expected" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "expected", .data = payload });
+    const cfg = try parse(t.io, arena, &.{ "--url", "http://a", "--expect-body-file", path });
+    try t.expectEqualStrings("GET", cfg.scenarios[0].method);
+    try t.expectEqualSlices(u8, payload, cfg.scenarios[0].expect_body.?);
+    try t.expectError(error.ConflictingExpectedBody, parse(t.io, arena, &.{ "--expect-body", "", "--expect-body-file", path }));
+    try t.expectError(error.ScenarioOptionConflict, parse(t.io, arena, &.{ "--scenario", "absent", "--expect-body-file", path }));
+    try t.expectError(error.ExpectedBodyReadFailed, parse(t.io, arena, &.{ "--url", "http://a", "--expect-body-file", "" }));
+    try t.expectError(error.UnexpectedResponseBody, parse(t.io, arena, &.{ "--url", "http://a", "--method", "HEAD", "--expect-body-file", path }));
 }
 
 test "reject malformed arguments, contradictory options, excessive load and invalid wire values" {

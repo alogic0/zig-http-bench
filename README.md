@@ -112,7 +112,11 @@ CLI flags apply to a single run without a scenario file.
 Use `run --help` for defaults. A path override replaces the path and query
 on both targets. Host, connection management and body framing are automatic.
 Use repeatable `--header` entries or `--body-file` for a binary payload
-(up to 16 MiB). A scenario file cannot read arbitrary local body files.
+(up to 16 MiB). Use `--expect-body-file FILE` to compare each response
+against a binary file of up to 16 MiB. The driver loads it once before
+timing and checks every byte and the decoded length on both endpoints.
+Choose one of `--expect-body` and `--expect-body-file`. File paths are
+available only on the command line. Scenario files cannot read local files.
 Response matching compares exact bytes after HTTP framing without decompressing
 content. The tool omits URLs, request headers and bodies from results. Use
 a non-sensitive scenario name. A request header or body in a paired

@@ -3,6 +3,7 @@
 const std = @import("std");
 const common = @import("common.zig");
 const downloads = @import("download.zig");
+const startup = @import("startup.zig");
 const host = @import("host.zig");
 const uploads = @import("upload.zig");
 const Io = std.Io;
@@ -61,7 +62,9 @@ const Phase = struct {
     order_index: ?usize = null,
     successes: u64,
     rps: f64,
-    latency_us: struct { p50: u64 = 0, p99: u64 },
+    latency_us: struct { p50: u64 = 0, p99: u64, count: u64 = 0 },
+    startup: ?startup.Metadata = null,
+    reused_requests: u64 = 0,
     ok: bool,
     revision: Text = "",
     zig_version: Text = "",
@@ -100,6 +103,11 @@ const Phase = struct {
             if (!counts.complete(p.successes)) return false;
         } else if (p.paired == null and eq(p.workload, "traffic_70_20_5_5")) return false;
         if (!p.ok or p.errors() != 0) return false;
+        if (p.startup) |meta| {
+            if ((!eq(p.workload, startup.first) and !eq(p.workload, startup.followup)) or
+                !eq(p.phase, "measure") or p.scheduled_requests != meta.samples or p.elapsed_ms <= 0 or
+                !meta.valid(p)) return false;
+        } else if (p.paired == null and (eq(p.workload, startup.first) or eq(p.workload, startup.followup))) return false;
         if (p.download) |meta| {
             if (p.upload != null or !meta.valid(p.workload, p.clients, p.successes, p.bytes)) return false;
         }
@@ -295,6 +303,7 @@ const Data = struct {
     uncertain: usize = 0,
     regressions: usize = 0,
     failed_comparisons: usize = 0,
+    startup_samples: ?usize = null,
 
     fn addPhase(d: *Data, a: Allocator, p: Phase) !void {
         if (!labelSafe(p.build) or !labelSafe(p.workload) or !labelSafe(p.phase) or !number(p.rps) or
@@ -304,6 +313,11 @@ const Data = struct {
             if (!eq(first.client_cpus orelse "", p.client_cpus orelse "") or !eq(first.server_cpus orelse "", p.server_cpus orelse "")) return error.InvalidRecord;
             if (first.paired != p.paired or first.scenario_count != p.scenario_count or
                 first.pairs_total != p.pairs_total) return error.InvalidRecord;
+        }
+        if (p.startup) |m| {
+            if (d.startup_samples != null and d.startup_samples.? != m.samples)
+                d.gap = "Inconsistent startup sample count";
+            d.startup_samples = m.samples;
         }
         try d.phases.append(a, p);
         try d.builds.put(a, p.build, p.streaming);
@@ -462,6 +476,15 @@ const Data = struct {
             }
             if (first.scenario_count) |count| {
                 if (d.series.count() != count *| d.builds.count()) d.gap = "Missing or repeated scenarios";
+            }
+        }
+        if (d.startup_samples != null) {
+            var builds = d.builds.keyIterator();
+            while (builds.next()) |name| {
+                const first = d.series.get(try key(a, name.*, startup.first, "measure"));
+                const next = d.series.get(try key(a, name.*, startup.followup, "measure"));
+                if (first == null or next == null or first.?.ids.count() != next.?.ids.count())
+                    d.gap = "Missing startup or follow-up measurement";
             }
         }
         for (d.comparisons.items) |*row| {
@@ -710,6 +733,16 @@ fn renderPhases(w: *Writer, d: *const Data, collapse: bool) !void {
         }
         if (p.offered_rps != 0) try w.print(" · {d} req/s offered", .{p.offered_rps});
         if (p.traffic) |v| try w.print(" · {d} JSON · {d} echo · {d} upload · {d} download", .{ v.json, v.echo, v.multipart, v.download });
+        if (p.startup) |meta| {
+            try w.print(" · {d} independent starts · rate excludes process launch", .{meta.samples});
+            if (eq(p.workload, startup.first)) {
+                try w.print("<br>Launch to TCP p50 / p99 · {d} / {d} µs<br>Launch to response p50 / p99 · {d} / {d} µs<br>{d} refused dials before readiness", .{
+                    meta.launch_to_connect_us.p50,  meta.launch_to_connect_us.p99,
+                    meta.launch_to_response_us.p50, meta.launch_to_response_us.p99,
+                    meta.connection_refusals,
+                });
+            }
+        }
         if (p.download) |meta| {
             try w.print(" · matched download · {d} KiB", .{meta.payload_bytes / 1024});
         }
@@ -730,13 +763,13 @@ fn renderPhases(w: *Writer, d: *const Data, collapse: bool) !void {
             try w.print("</td><td>{d}</td><td><b>{d}</b>", .{ p.latency_us.p50, p.latency_us.p99 });
             try meter(w, @floatFromInt(p.latency_us.p99), @floatFromInt(d.max_p99), true);
             try w.writeAll("</td>");
-            if (p.cpu_us_per_req) |cpu| try w.print("<td>{d:.2}", .{cpu}) else try w.writeAll("<td>—");
+            if (p.cpu_us_per_req != null and p.startup == null) try w.print("<td>{d:.2}", .{p.cpu_us_per_req.?}) else try w.writeAll("<td>—");
             if ((p.upload != null or p.download != null) and p.cpu_us_per_gib != null) try w.print("<small>{d:.0} µs/GiB</small>", .{p.cpu_us_per_gib.?});
-            if (p.client_cpu_us) |cpu| try w.print("<small>Client {d:.2} ms</small>", .{@as(f64, @floatFromInt(cpu)) / 1000});
+            if (p.client_cpu_us != null and p.startup == null) try w.print("<small>Client {d:.2} ms</small>", .{@as(f64, @floatFromInt(p.client_cpu_us.?)) / 1000});
             try w.writeAll("</td>");
         }
-        if (p.rss_kib) |rss| try w.print("<td>{d}</td>", .{rss}) else try w.writeAll("<td>—</td>");
-        if (p.threads) |threads| try w.print("<td>{d}</td>", .{threads}) else try w.writeAll("<td>—</td>");
+        if (p.rss_kib != null and p.startup == null) try w.print("<td>{d}</td>", .{p.rss_kib.?}) else try w.writeAll("<td>—</td>");
+        if (p.threads != null and p.startup == null) try w.print("<td>{d}</td>", .{p.threads.?}) else try w.writeAll("<td>—</td>");
         try w.writeAll("<td>");
         if (p.time_wait_before) |before| try w.print("{d} → ", .{before});
         if (p.time_wait) |after| try w.print("{d}", .{after}) else try w.writeAll("—");
@@ -1239,4 +1272,46 @@ test "invalid CLI thresholds and malformed or empty input never pass" {
     for ([_]Text{ "{", "[]", "{}", "{\"record_type\":\"phase\"}" }) |malformed| {
         try t.expectError(error.InvalidRecord, Data.analyze(arena.allocator(), malformed, .{}));
     }
+}
+
+test "startup requires complete launch timings, exact bodies and both fresh connections" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = good_phase;
+    const n = startup.min_samples;
+    const timing = common.LatencySummary{ .p50 = 10, .p95 = 30, .p99 = 40, .max = 55, .count = n };
+    p.workload = startup.first;
+    p.startup = .{
+        .samples = n,
+        .connection_refusals = 1,
+        .launch_to_connect_us = timing,
+        .launch_to_response_us = timing,
+    };
+    p.elapsed_ms = 5;
+    p.clients = 1;
+    p.successes = n;
+    p.scheduled_requests = n;
+    p.bytes = n * startup.body.len;
+    p.latency_us = .{ .p50 = 5, .p99 = 23, .count = n };
+    try t.expect(p.healthy());
+    var broken = p;
+    broken.bytes = p.bytes.? - 1;
+    try t.expect(!broken.healthy());
+    broken = p;
+    broken.reused_requests = 1;
+    try t.expect(!broken.healthy());
+    broken = p;
+    broken.startup.?.launch_to_response_us.count -= 1;
+    try t.expect(!broken.healthy());
+    broken = p;
+    broken.startup = null;
+    try t.expect(!broken.healthy());
+
+    var input: Writer.Allocating = .init(a);
+    try record(&input.writer, p);
+    try t.expectError(error.MissingPairs, (try Data.analyze(a, input.written(), .{})).enforce(false));
+    p.workload = startup.followup;
+    try record(&input.writer, p);
+    try (try Data.analyze(a, input.written(), .{})).enforce(true);
 }

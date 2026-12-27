@@ -251,6 +251,52 @@ at 128. Timed sweeps honor the full requested duration outside quick
 mode. Workers start behind a shared gate and each phase retains at most
 one million latency samples per metric. Counts include every request.
 
+### Measure startup
+
+```sh
+"$bench" bench --candidate-bin "$fixtures/fixture-server" \
+  --httpz-bin "$fixtures/fixture-httpz" --candidate-scheduler epoll \
+  --suite startup --startup-samples 128 --pairs 6 --order randomized \
+  --seed 20261227 > startup.ndjson
+"$bench" check startup.ndjson
+"$bench" report startup.ndjson --html startup.html
+```
+
+Each build gets a fresh process per observation. Every process serves
+exactly two checked `GET /healthz` requests on separate TCP connections.
+The first successful dial carries the first request. Both fixtures
+use the same timed READY handshake and the same connection procedure.
+The driver retries connection refusals only until that first dial succeeds.
+This handles fixtures that print their port before calling listen.
+The driver skips warmup, thread settling, probe connections and procfs
+snapshots between process creation and the two requests.
+
+- `startup_first` and `startup_followup` measure from the successful
+  dial attempt through the exact response body. Their rates divide
+  completed requests by the sum of these request intervals. The rates
+  exclude process launches and teardown. The usual p99 and rate checks
+  apply independently to both workloads.
+- Each phase carries `startup.launch_to_connect_us` and
+  `startup.launch_to_response_us`, timed from the call to spawn through
+  the first established TCP connection or complete response, respectively.
+  These include any refused attempts counted in `startup.connection_refusals`.
+  The connection measurement includes the successful handshake and port
+  announcement. The `startup_first` summary adds paired p50 and p99 ratios
+  for each launch interval, for example `startup.launch_to_response_p99_us`.
+  Launch intervals are diagnostic. Resource samples are unavailable and
+  the raw phase resource fields contain zeroes.
+- The default is 128 independent starts per build per pair, or 101 with
+  `--quick`. Set `--startup-samples` to 101–4096. The lower bound keeps
+  the p99 index below the maximum. More samples help stabilize tails.
+  Sample count, exact payload length, latency counts and both workloads
+  are required. A failed start stops that batch and retains both failed
+  phase records.
+
+The `edge` suite includes the same measurement once, including when both
+suite names are selected. This replaces the old `edge_cold_start` workload,
+which combined the first request with 15 later connections on one process.
+Avoid comparing these two methods as a single time series.
+
 ### Compare downloads
 
 ```sh

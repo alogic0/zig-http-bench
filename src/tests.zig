@@ -7,6 +7,7 @@ test {
     _ = @import("runner.zig");
     _ = @import("host.zig");
     _ = @import("worker.zig");
+    _ = @import("app.zig");
     _ = @import("order.zig");
     _ = @import("endpoint.zig");
     _ = @import("scenario.zig");
@@ -52,6 +53,31 @@ fn invoke(a: std.mem.Allocator, dir: Io.Dir, argv: []const []const u8, expected:
     try t.expect(std.mem.indexOf(u8, result.stderr, "secret-test-token") == null);
     try t.expect(std.mem.indexOf(u8, result.stdout, "secret-test-token") == null);
     return result.stdout;
+}
+
+test "application runs require web fixtures, a nonzero duration and bounded clients" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const cli = try Io.Dir.cwd().realPathFileAlloc(t.io, @import("bins").cli, a);
+    const app = [_][]const u8{ cli, "bench", "--suite", "app", "--candidate-bin", "./missing", "--quick" };
+    _ = try invoke(a, tmp.dir, &(app ++ .{ "--candidate-mode", "raw" }), 2);
+    _ = try invoke(a, tmp.dir, &(app ++ .{ "--baseline-bin", "./missing", "--baseline-mode", "exchange" }), 2);
+    _ = try invoke(a, tmp.dir, &(app ++ .{ "--duration-ms", "0" }), 2);
+    _ = try invoke(a, tmp.dir, &(app ++ .{ "--active-clients", "513" }), 2);
+    const failed = try invoke(a, tmp.dir, &(app ++ .{ "--active-clients", "1" }), 1);
+    try t.expect(std.mem.indexOf(u8, failed, "\"workload\":\"app\"") != null);
+    try t.expect(std.mem.indexOf(u8, failed, "\"ok\":false") != null);
+}
+
+test "app rejects an older fixture missing the validation routes" {
+    var server = try (Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(t.io, .{});
+    defer server.deinit(t.io);
+    var future = try t.io.concurrent(serve, .{&server});
+    defer future.cancel(t.io);
+    try t.expectError(error.ExpectedAppRejection, @import("app.zig").preflight(t.io, t.allocator, server.socket.address.getPort()));
 }
 
 test "matched fixture failures retain all three sizes and cannot pass check" {

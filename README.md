@@ -344,6 +344,8 @@ Do not add the p99 values. They can come from different requests.
 starts, including failed attempts. `missed_arrivals` counts the difference.
 Any missed arrival or failed request fails the phase. A sweep continues
 through all rates and retains partial results even if a high rate fails.
+Each `rate_sweep` records the planned number of rates, targets and pairs so
+`check` can detect a missing final rate even in a single-build run.
 The `check` and `report` commands flag the first rate where the median
 request p99 reaches twice its value at the lowest rate for that build.
 This diagnostic needs at least two runs and 101 observations per run at

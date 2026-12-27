@@ -11,6 +11,7 @@ const Writer = Io.Writer;
 const Allocator = std.mem.Allocator;
 const Text = []const u8;
 const Ratio = common.RatioStats;
+const Offered = @import("worker.zig").Offered;
 const Percentiles = struct {
     p50: u64 = 0,
     p99: u64,
@@ -119,6 +120,7 @@ const Phase = struct {
     offered_rps: u64 = 0,
     scheduled_requests: u64 = 0,
     capacity_rps: ?u64 = null,
+    rate_sweep: ?Offered.Plan = null,
     missed_arrivals: ?u64 = null,
     schedule_delay_us: ?Percentiles = null,
     request_latency_us: ?Percentiles = null,
@@ -153,7 +155,7 @@ const Phase = struct {
 
     fn healthy(p: Phase) bool {
         if (p.isRate()) {
-            const scheduled = @import("worker.zig").Offered.count(p.offered_rps, p.measurement_ms orelse return false) catch return false;
+            const scheduled = Offered.count(p.offered_rps, p.measurement_ms orelse return false) catch return false;
             var buf: [32]u8 = undefined;
             const expected = std.fmt.bufPrint(&buf, "rps_{d}", .{p.offered_rps}) catch return false;
             if (!eq(expected, p.phase) or p.clients == 0 or p.capacity_rps == 0 or
@@ -506,6 +508,7 @@ const Data = struct {
         if (!entry.found_existing) entry.value_ptr.* = .{ .transfer = Transfer.from(p), .expected = p.pairs_total, .matched_uploads = matched, .matched_downloads = p.download != null };
         const s = entry.value_ptr;
         if (!entry.found_existing) {
+            if (p.rate_sweep) |plan| s.expected = plan.pairs;
             s.clients = p.clients;
             s.idle_rounds = p.idle_rounds;
             s.idle_wait_ms = p.idle_wait_ms;
@@ -1746,10 +1749,30 @@ const RateRow = struct {
 
 fn collectRates(a: Allocator, d: *Data) !void {
     var rates: std.ArrayList(*const Phase) = .empty;
-    for (d.phases.items) |*p| if (p.isRate()) {
+    var plan: ?Offered.Plan = null;
+    var points: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    for (d.phases.items) |*p| {
+        if (p.rate_sweep) |s| {
+            if (plan != null and !std.meta.eql(plan.?, s)) d.gap = "Inconsistent rate sweep plan";
+            plan = s;
+        }
+        if (!p.isRate()) continue;
+        try points.put(a, p.offered_rps, {});
         try rates.append(a, p);
-    };
+    }
+    if (plan) |s| {
+        if (s.points == 0 or s.targets == 0 or s.pairs == 0 or points.count() != s.points or
+            d.builds.count() != s.targets or rates.items.len != s.points *| s.targets *| s.pairs)
+            d.gap = "Incomplete rate sweep";
+    }
     if (rates.items.len == 0) return;
+    // Validate the entire grid before interpreting any p99 crossing.
+    const ref = rates.items[0];
+    for (rates.items) |p| {
+        if (p.clients != ref.clients or p.measurement_ms != ref.measurement_ms or
+            p.capacity_rps != ref.capacity_rps or !std.meta.eql(p.rate_sweep, plan))
+            d.gap = "Inconsistent rate sweep settings";
+    }
     std.mem.sort(*const Phase, rates.items, {}, RateRow.before);
     const scratch = try a.alloc(f64, rates.items.len);
     var start: usize = 0;
@@ -1781,8 +1804,6 @@ fn collectRates(a: Allocator, d: *Data) !void {
             failed = failed or !p.healthy();
             limited = limited or p.saturation.limited();
             sparse = sparse or p.latency_us.count < 101;
-            if (p.clients != rates.items[0].clients or p.measurement_ms != rates.items[0].measurement_ms or
-                p.capacity_rps != rates.items[0].capacity_rps) d.gap = "Inconsistent rate sweep settings";
         }
         if (failed or limited or sparse or d.gap != null or d.invalid_line != 0) {
             row.status = if (failed) "Incomplete load" else if (limited) "Generator limited" else "Insufficient data";
@@ -1829,6 +1850,7 @@ test "rate sweeps separate start delay from request time and qualify a doubling"
     var sample = good_phase;
     sample.workload = "rate_json";
     sample.clients = 8;
+    sample.rate_sweep = .{ .points = 3, .pairs = 2, .targets = 1 };
     sample.measurement_ms = 1000;
     for ([_]u64{ 2000, 1000, 3000 }, [_]Text{ "rps_2000", "rps_1000", "rps_3000" }) |rate, label| {
         sample.phase = label;
@@ -1840,6 +1862,11 @@ test "rate sweeps separate start delay from request time and qualify a doubling"
         sample.rps = @floatFromInt(rate);
         sample.latency_us = .{ .p99 = 550, .count = rate };
         sample.schedule_delay_us = .{ .p99 = 500, .count = rate };
+        if (rate == 3000) {
+            const partial = try Data.analyze(a, buf.written(), .{});
+            try t.expectEqual(Verdict.incomplete, partial.verdict());
+            try t.expectEqualStrings("Insufficient data", partial.rates.items[1].status);
+        }
         for (0..2) |i| {
             sample.paired_run_id = i;
             sample.request_latency_us = .{ .p99 = rate / 100 + i * (rate / 1000), .count = rate };

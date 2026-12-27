@@ -198,6 +198,7 @@ const PhaseRecord = struct {
     offered_rps: u64 = 0,
     scheduled_requests: u64 = 0,
     capacity_rps: ?u64 = null,
+    rate_sweep: ?Offered.Plan = null,
     attempts: ?usize = null,
     missed_arrivals: ?u64 = null,
     schedule_delay_us: ?common.LatencySummary = null,
@@ -308,6 +309,7 @@ const StoredSample = struct {
 };
 
 const Driver = struct {
+    rate_sweep: ?Offered.Plan = null,
     order_index: usize = 0,
     io: Io,
     gpa: Allocator,
@@ -352,6 +354,7 @@ const Driver = struct {
 
     fn emitPhase(self: *Driver, target: BuildTarget, phase: PhaseRecord) void {
         var rec = phase;
+        if (std.mem.eql(u8, rec.workload, RateSweep.workload)) rec.rate_sweep = self.rate_sweep;
         rec.order_index = self.order_index;
         rec.configured_workers = target.workers;
         rec.metrics_enabled = self.cfg.metrics and !target.is_httpz;
@@ -2638,6 +2641,7 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
     });
 
     var driver = Driver{
+        .rate_sweep = if (suites.rates) .{ .points = rate_grid.count, .targets = targets.items.len, .pairs = cfg.pairs } else null,
         .placement = placement,
         .tw_limit = host.timeWaitLimit(io),
         .io = io,

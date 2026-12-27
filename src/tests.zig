@@ -80,6 +80,7 @@ test "rate sweeps validate options and report scheduled arrivals even on spawn f
             clients: usize,
             offered_rps: u64,
             capacity_rps: u64,
+            rate_sweep: @import("worker.zig").Offered.Plan,
             scheduled_requests: u64,
             missed_arrivals: u64,
             attempts: usize,
@@ -88,6 +89,7 @@ test "rate sweeps validate options and report scheduled arrivals even on spawn f
         try t.expectEqualStrings(try a.print("rps_{d}", .{rps}), row.phase);
         try t.expectEqual(12, row.clients);
         try t.expectEqual(100, row.capacity_rps);
+        try t.expectEqual(@import("worker.zig").Offered.Plan{ .points = 6, .targets = 1, .pairs = 1 }, row.rate_sweep);
         try t.expectEqual(rps, row.offered_rps);
         try t.expectEqual((rps + 1) / 2, row.scheduled_requests);
         try t.expectEqual(row.scheduled_requests, row.missed_arrivals);

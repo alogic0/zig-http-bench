@@ -127,6 +127,10 @@ test "mixed traffic has a fixed route distribution per connection" {
 // Arrival i belongs to client i % clients. Compute its time directly to avoid
 // accumulating rounding error at rates that do not divide one second.
 pub const Offered = struct {
+    /// Expected dimensions, including targets or rates that may be missing
+    /// entirely if a sweep was interrupted.
+    pub const Plan = struct { points: usize, targets: usize, pairs: usize };
+
     pub fn count(rate: u64, duration_ms: u64) !usize {
         if (rate == 0 or duration_ms == 0) return error.InvalidArgument;
         const n = (@as(u128, rate) * duration_ms + 999) / 1000;

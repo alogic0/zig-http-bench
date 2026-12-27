@@ -58,7 +58,7 @@ fn commandHelp(cmd: Text) !Text {
     if (eq(cmd, "bench")) return
     \\zig-http-bench bench --candidate-bin FIXTURE [options]
     \\  --baseline-bin FIXTURE  --httpz-bin FIXTURE  --revision LABEL
-    \\  --suite core,json,traffic,app,idle,sweep,workers,mixed,offered,edge,startup,streaming,uploads,downloads
+    \\  --suite core,json,traffic,app,idle,sweep,workers,mixed,offered,rates,edge,startup,streaming,uploads,downloads
     \\  --active-clients N  1..512 concurrent clients for json, traffic, app and workers (default 8)
     \\  --worker-sweep LIST Epoll candidate limits for workers (default auto,1,2,4,8,16)
     \\  --idle-samples N    Minimum reuse observations per idle stage, 101..4096 (default 256)
@@ -78,6 +78,9 @@ fn commandHelp(cmd: Text) !Text {
     \\  --matched-uploads   Check /stream-upload on every build at 64 KiB, 1 MiB, 16 MiB
     \\                      Use with --suite uploads (or streaming). Time with --stream-duration-ms.
     \\  --rate N  --offered-clients N  --max-conn N  --metrics 0|1
+    \\  --suite rates       Keep-alive JSON with --offered-clients at each selected rate
+    \\    --rates LIST      Comma-separated requests/s, up to 16 distinct positive rates
+    \\    --capacity-rps N  Instead sweep 25/50/75/90/100/110 percent of measured capacity
     \\  --idle-ms N  --idle-wait-ms N  --idle-peers N
     \\Use the zig-http-server fixture executables. For an HTTP URL use 'run'.
     \\

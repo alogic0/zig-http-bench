@@ -140,6 +140,33 @@ pub const Offered = struct {
     pub fn offset(rate: u64, index: usize) i96 {
         return @intCast(@as(u128, index) * std.time.ns_per_s / rate);
     }
+
+    /// Additional per-client reservoirs, allocated only for matched-rate
+    /// measurements. Split each checked response at the real attempt start.
+    pub const Timings = struct {
+        delay: common.LatencyRecorder = .{},
+        request: common.LatencyRecorder = .{},
+
+        pub fn deinit(self: *Timings, gpa: Allocator) void {
+            self.delay.deinit(gpa);
+            self.request.deinit(gpa);
+        }
+
+        pub fn mergeFrom(self: *Timings, gpa: Allocator, other: *const Timings) void {
+            self.delay.mergeFrom(gpa, &other.delay);
+            self.request.mergeFrom(gpa, &other.request);
+        }
+
+        pub fn complete(self: *const Timings, successes: u64) bool {
+            return !self.delay.lost_samples and !self.request.lost_samples and
+                self.delay.count == successes and self.request.count == successes;
+        }
+
+        fn record(self: *Timings, gpa: Allocator, scheduled: Io.Timestamp, started: Io.Timestamp, done_ns: i96) void {
+            self.delay.record(gpa, @intCast(@max(0, scheduled.durationTo(started).toMicroseconds())));
+            self.request.record(gpa, @intCast(@max(0, started.durationTo(.{ .nanoseconds = done_ns }).toMicroseconds())));
+        }
+    };
 };
 
 test "offered arrivals cover the interval exactly once across uneven clients" {
@@ -160,6 +187,23 @@ test "offered arrivals cover the interval exactly once across uneven clients" {
     try t.expectError(error.InvalidArgument, Offered.count(std.math.maxInt(u64), 2000));
 }
 
+test "rate diagnostics split each successful request before sampling percentiles" {
+    const t = std.testing;
+    var timings: Offered.Timings = .{};
+    defer timings.deinit(t.allocator);
+    timings.record(t.allocator, .{ .nanoseconds = 1000 }, .{ .nanoseconds = 4000 }, 5000);
+    timings.record(t.allocator, .{ .nanoseconds = 5000 }, .{ .nanoseconds = 5000 }, 14000);
+    try t.expectEqualSlices(u64, &.{ 3, 0 }, timings.delay.samples.items);
+    try t.expectEqualSlices(u64, &.{ 1, 9 }, timings.request.samples.items);
+    var merged: Offered.Timings = .{};
+    defer merged.deinit(t.allocator);
+    merged.mergeFrom(t.allocator, &timings);
+    try t.expect(merged.complete(2));
+    try t.expect(!merged.complete(3));
+    merged.delay.lost_samples = true;
+    try t.expect(!merged.complete(2));
+}
+
 pub const WorkerConfig = struct {
     io: Io,
     gpa: Allocator,
@@ -168,6 +212,7 @@ pub const WorkerConfig = struct {
     stop_flag: *std.atomic.Value(bool),
     fixed_requests: ?usize = null, // if non-null, run exact count instead of waiting for stop_flag
     offered_rate: u64 = 0,
+    offered_timings: ?*Offered.Timings = null,
     start_gate: ?*Io.Event = null,
     start_ts: Io.Timestamp,
     worker_index: usize,
@@ -244,6 +289,7 @@ pub const WorkerConfig = struct {
 
             self.attempts += 1;
             const expect_reuse = conn_opt != null;
+            const started = if (self.offered_timings != null) Io.Timestamp.now(self.io, .awake) else undefined;
             if (request_start == null and (self.spec.remote != null or !self.spec.keep_alive))
                 request_start = Io.Timestamp.now(self.io, .awake);
             if (conn_opt == null) {
@@ -282,6 +328,7 @@ pub const WorkerConfig = struct {
             );
             if (res.ok) {
                 self.successes += 1;
+                if (self.offered_timings) |times| times.record(self.gpa, request_start.?, started, conn.last_done_ns);
                 if (self.spec.traffic != null) self.traffic.record(kind);
                 if (self.spec.app != null) self.app.record(app_kind);
                 if (res.reused) self.reused_requests += 1;

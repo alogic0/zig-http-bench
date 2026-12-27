@@ -55,6 +55,48 @@ fn invoke(a: std.mem.Allocator, dir: Io.Dir, argv: []const []const u8, expected:
     return result.stdout;
 }
 
+test "rate sweeps validate options and report scheduled arrivals even on spawn failure" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const cli = try Io.Dir.cwd().realPathFileAlloc(t.io, @import("bins").cli, a);
+    const args = [_][]const u8{ cli, "bench", "--suite", "rates", "--candidate-bin", "./missing", "--quick" };
+    _ = try invoke(a, tmp.dir, &args, 2);
+    _ = try invoke(a, tmp.dir, &(args ++ .{ "--rates", "20", "--capacity-rps", "50" }), 2);
+    _ = try invoke(a, tmp.dir, &(args ++ .{ "--rates", "20", "--rate", "50" }), 2);
+    _ = try invoke(a, tmp.dir, &(args ++ .{ "--capacity-rps", "9" }), 2);
+    _ = try invoke(a, tmp.dir, &(args ++ .{ "--capacity-rps", "100", "--offered-clients", "0" }), 2);
+    _ = try invoke(a, tmp.dir, &(args ++ .{ "--rates", "20", "--duration-ms", "0" }), 2);
+    _ = try invoke(a, tmp.dir, &.{ cli, "bench", "--suite", "json", "--rates", "10" }, 2);
+    for ([_][]const u8{ "", "0", "5,,10", "1,1", "5,", "-3", "1000000001", "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17" }) |list|
+        _ = try invoke(a, tmp.dir, &(args ++ .{ "--rates", list }), 2);
+    const failed = try invoke(a, tmp.dir, &(args ++ .{ "--capacity-rps", "100", "--offered-clients", "12" }), 1);
+    var lines = std.mem.tokenizeScalar(u8, failed, '\n');
+    for ([_]u64{ 25, 50, 75, 90, 100, 110 }) |rps| {
+        const row = try std.json.parseFromSliceLeaky(struct {
+            phase: []const u8,
+            clients: usize,
+            offered_rps: u64,
+            capacity_rps: u64,
+            scheduled_requests: u64,
+            missed_arrivals: u64,
+            attempts: usize,
+            ok: bool,
+        }, a, lines.next() orelse return error.NoPhase, .{ .ignore_unknown_fields = true });
+        try t.expectEqualStrings(try a.print("rps_{d}", .{rps}), row.phase);
+        try t.expectEqual(12, row.clients);
+        try t.expectEqual(100, row.capacity_rps);
+        try t.expectEqual(rps, row.offered_rps);
+        try t.expectEqual((rps + 1) / 2, row.scheduled_requests);
+        try t.expectEqual(row.scheduled_requests, row.missed_arrivals);
+        try t.expect(row.attempts == 0 and !row.ok);
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "failed-rates.ndjson", .data = failed });
+    _ = try invoke(a, tmp.dir, &.{ cli, "check", "failed-rates.ndjson" }, 1);
+}
+
 test "application runs require web fixtures, a nonzero duration and bounded clients" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

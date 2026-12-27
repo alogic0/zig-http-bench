@@ -34,6 +34,7 @@ const SuiteFlags = struct {
     workers: bool = false,
     mixed: bool = false,
     offered: bool = false,
+    rates: bool = false,
     edge: bool = false,
     startup: bool = false,
     streaming: bool = false,
@@ -89,6 +90,8 @@ const SuiteFlags = struct {
                 flags.mixed = true;
             } else if (std.mem.eql(u8, tok, "offered")) {
                 flags.offered = true;
+            } else if (std.mem.eql(u8, tok, "rates")) {
+                flags.rates = true;
             } else if (std.mem.eql(u8, tok, "edge")) {
                 flags.edge = true;
             } else if (std.mem.eql(u8, tok, "startup")) {
@@ -139,6 +142,8 @@ const Config = struct {
     duration_set: bool = false,
     suite_spec: ?[]const u8 = null,
     offered_rate: u64 = 5000,
+    rates: ?[]const u8 = null,
+    capacity_rps: ?u64 = null,
     offered_clients: usize = 8,
     active_clients: ?usize = null,
     idle_ms: u32 = 1000,
@@ -192,6 +197,11 @@ const PhaseRecord = struct {
     saturation: host.Saturation = .{},
     offered_rps: u64 = 0,
     scheduled_requests: u64 = 0,
+    capacity_rps: ?u64 = null,
+    attempts: ?usize = null,
+    missed_arrivals: ?u64 = null,
+    schedule_delay_us: ?common.LatencySummary = null,
+    request_latency_us: ?common.LatencySummary = null,
     workload: []const u8,
     phase: []const u8,
     seed: u64,
@@ -563,6 +573,8 @@ test "churn measures dial once, preserves scheduled time and skips failed dials"
         .{ .fail = true, .expected = &.{} },
     }) |case| {
         Clock.current = Io.Timestamp.now(t.io, .awake);
+        var timings: Offered.Timings = .{};
+        defer timings.deinit(t.allocator);
         var worker = WorkerConfig{
             .io = io,
             .gpa = t.allocator,
@@ -576,6 +588,7 @@ test "churn measures dial once, preserves scheduled time and skips failed dials"
             .stop_flag = &stop,
             .fixed_requests = 2,
             .offered_rate = if (case.scheduled) 1000 else 0,
+            .offered_timings = if (case.scheduled) &timings else null,
             .start_ts = .{ .nanoseconds = Clock.current.nanoseconds - 4 * std.time.ns_per_ms },
             .worker_index = 0,
             .total_workers = 1,
@@ -589,6 +602,10 @@ test "churn measures dial once, preserves scheduled time and skips failed dials"
         try t.expectEqual(@as(u64, @intFromBool(case.keep_alive)), worker.reused_requests);
         try t.expectEqualSlices(u64, case.expected, worker.ttfb.samples.items);
         try t.expectEqualSlices(u64, case.expected, worker.lat.samples.items);
+        if (case.scheduled) {
+            try t.expectEqualSlices(u64, &.{ 4_000, 40_000 }, timings.delay.samples.items);
+            try t.expectEqualSlices(u64, &.{ 37_000, 37_000 }, timings.request.samples.items);
+        }
     }
 }
 
@@ -623,6 +640,12 @@ fn runWorkloadPhase(
     var start_ts: Io.Timestamp = undefined;
     var start_gate: Io.Event = .unset;
     const scheduled = if (offered_rps_total == 0) 0 else Offered.count(offered_rps_total, duration_ms.?) catch unreachable; // validated at startup
+    const measure_rates = scheduled > 0 and std.mem.eql(u8, spec.name, RateSweep.workload);
+    const timings = if (measure_rates) gpa.alloc(Offered.Timings, clients) catch unreachable else null;
+    defer if (timings) |all| {
+        for (all) |*item| item.deinit(gpa);
+        gpa.free(all);
+    };
 
     var group: Io.Group = .init;
     for (workers, 0..) |*w, i| {
@@ -631,6 +654,7 @@ fn runWorkloadPhase(
             .max_stored_samples = @min(250_000, 1_000_000 / clients),
             .rng = .init(driver.cfg.seed +% i),
         };
+        if (timings) |all| all[i] = .{ .delay = reservoir, .request = reservoir };
         w.* = .{
             .lat = reservoir,
             .ttfb = reservoir,
@@ -641,6 +665,7 @@ fn runWorkloadPhase(
             .stop_flag = &stop_flag,
             .fixed_requests = if (scheduled > 0) Offered.share(scheduled, clients, i) else fixed_per_client,
             .offered_rate = offered_rps_total,
+            .offered_timings = if (timings) |all| &all[i] else null,
             .start_gate = &start_gate,
             .start_ts = undefined,
             .worker_index = i,
@@ -673,6 +698,9 @@ fn runWorkloadPhase(
     const tw = order.timeWait(io) catch null;
 
     var total_ok: u64 = 0;
+    var attempts: usize = 0;
+    var merged_timings: Offered.Timings = .{};
+    defer merged_timings.deinit(gpa);
     var traffic: worker_mod.Traffic = .{};
     var app: worker_mod.App = .{};
     var total_reused: u64 = 0;
@@ -686,6 +714,8 @@ fn runWorkloadPhase(
     var first_err: []const u8 = "";
     for (workers) |*w| {
         total_ok += w.successes;
+        attempts += w.attempts;
+        if (w.offered_timings) |times| merged_timings.mergeFrom(gpa, times);
         if (spec.traffic != null) traffic.add(w.traffic);
         if (spec.app != null) app.add(w.app);
         total_reused += w.reused_requests;
@@ -717,6 +747,10 @@ fn runWorkloadPhase(
     var is_ok = !merged_lat.lost_samples and !merged_ttfb.lost_samples and total_errs.total() == 0 and total_ok > 0 and (!spec.keep_alive or reuse_ok) and
         (scheduled == 0 or total_ok == scheduled);
     if (scheduled > 0 and total_ok != scheduled and first_err.len == 0) first_err = "missed_offered_load";
+    if (measure_rates and (!merged_timings.complete(total_ok) or attempts != scheduled)) {
+        is_ok = false;
+        if (first_err.len == 0) first_err = "incomplete_rate_samples";
+    }
     if ((spec.traffic != null and !traffic.complete(total_ok)) or (spec.app != null and !app.complete(total_ok))) {
         is_ok = false;
         if (first_err.len == 0) first_err = "incomplete_route_mix";
@@ -744,6 +778,11 @@ fn runWorkloadPhase(
         .connection_limit = server.connection_limit,
         .idle_timeout_ms = server.idle_timeout_ms,
         .scheduled_requests = scheduled,
+        .capacity_rps = if (measure_rates) driver.cfg.capacity_rps else null,
+        .attempts = if (measure_rates) attempts else null,
+        .missed_arrivals = if (measure_rates) scheduled -| attempts else null,
+        .schedule_delay_us = if (measure_rates) merged_timings.delay.summarize() else null,
+        .request_latency_us = if (measure_rates) merged_timings.request.summarize() else null,
         .traffic = if (spec.traffic != null) traffic else null,
         .app = if (spec.app != null) app else null,
         .workload = spec.name,
@@ -1363,6 +1402,88 @@ fn runMixedSuiteForTarget(driver: *Driver, target: BuildTarget, pair_id: usize) 
     rec.reuse_verified = rec.reuse_verified and (idle_reused == opened);
     rec.ok = rec.errors_by_stage.total() == 0 and rec.reuse_verified and opened == idle_n;
     driver.emitPhase(target, rec);
+}
+
+const RateSweep = struct {
+    const workload = "rate_json";
+    const percentages = [_]u64{ 25, 50, 75, 90, 100, 110 };
+    // Labels live until all paired summaries have been emitted.
+    const Point = struct {
+        rate: u64,
+        label: [24]u8 = undefined,
+        len: usize = 0,
+    };
+    points: [16]Point = undefined,
+    count: usize = 0,
+
+    fn add(self: *RateSweep, rate: u64, duration_ms: u64) !void {
+        // The schedule has nanosecond resolution.
+        if (rate > std.time.ns_per_s or self.count == self.points.len) return error.InvalidArgument;
+        _ = try Offered.count(rate, duration_ms);
+        for (self.points[0..self.count]) |item| if (item.rate == rate) return error.InvalidArgument;
+        const item = &self.points[self.count];
+        item.* = .{ .rate = rate };
+        item.len = (try std.fmt.bufPrint(&item.label, "rps_{d}", .{rate})).len;
+        self.count += 1;
+    }
+
+    fn parse(cfg: Config) !RateSweep {
+        var result: RateSweep = .{};
+        if (cfg.capacity_rps) |capacity| {
+            if (cfg.rates != null or capacity < 10 or capacity > std.time.ns_per_s) return error.InvalidArgument;
+            for (percentages) |pct| try result.add(capacity * pct / 100, cfg.duration_ms);
+        } else {
+            var it = std.mem.splitScalar(u8, cfg.rates orelse return error.InvalidArgument, ',');
+            while (it.next()) |token| {
+                const rate = std.fmt.parseUnsigned(u64, token, 10) catch return error.InvalidArgument;
+                try result.add(rate, cfg.duration_ms);
+            }
+        }
+        return result;
+    }
+
+    fn run(grid: *const RateSweep, driver: *Driver, target: BuildTarget, pair_id: usize) void {
+        const cfg = driver.cfg;
+        const clients = cfg.offered_clients;
+        const max_conn = @max(cfg.max_conn, clients + 32);
+        var spec = health;
+        spec.name = workload;
+        // Rotate which rate goes first. All targets use the same order per pair.
+        for (0..grid.count) |i| {
+            const point = &grid.points[(i + pair_id) % grid.count];
+            const phase = point.label[0..point.len];
+            var srv = driver.spawnBuild(target, cfg.idle_ms, max_conn, 5000, 5000, 10000) catch |err| {
+                common.logStderr(driver.io, "[error] failed to spawn {s} for {s}/{s} ({s})\n", .{ target.name, workload, phase, @errorName(err) });
+                var failed = failedPhase(driver, target, workload, phase, pair_id);
+                failed.clients = clients;
+                failed.measurement_ms = cfg.duration_ms;
+                failed.capacity_rps = cfg.capacity_rps;
+                failed.offered_rps = point.rate;
+                failed.scheduled_requests = Offered.count(point.rate, cfg.duration_ms) catch unreachable;
+                failed.attempts = 0;
+                failed.missed_arrivals = failed.scheduled_requests;
+                failed.schedule_delay_us = .{};
+                failed.request_latency_us = .{};
+                driver.emitPhase(target, failed);
+                continue;
+            };
+            defer srv.stop(driver.io);
+            driver.emitPhase(target, runWorkloadPhase(driver, target, &srv, spec, "warmup", pair_id, clients, 0, null, 15, 0));
+            driver.emitPhase(target, runWorkloadPhase(driver, target, &srv, spec, phase, pair_id, clients, 0, cfg.duration_ms, null, point.rate));
+        }
+    }
+};
+
+test "capacity sweep scales once and validates every schedule before spawning" {
+    const t = std.testing;
+    const grid = try RateSweep.parse(.{ .capacity_rps = 123 });
+    try t.expectEqual(6, grid.count);
+    for (grid.points[0..grid.count], [_]u64{ 30, 61, 92, 110, 123, 135 }) |p, expected| try t.expectEqual(expected, p.rate);
+    try t.expectEqualStrings("rps_135", grid.points[5].label[0..grid.points[5].len]);
+    try t.expectError(error.InvalidArgument, RateSweep.parse(.{ .rates = "5", .duration_ms = 0 }));
+    try t.expectError(error.InvalidArgument, RateSweep.parse(.{ .capacity_rps = std.math.maxInt(u64) }));
+    try t.expectError(error.InvalidArgument, RateSweep.parse(.{ .capacity_rps = 1_000_000_000 }));
+    try t.expectError(error.InvalidArgument, RateSweep.parse(.{ .rates = "1,01" }));
 }
 
 fn runOfferedSuiteForTarget(driver: *Driver, target: BuildTarget, pair_id: usize) void {
@@ -2237,7 +2358,7 @@ fn emitSummariesAndTables(driver: *Driver, suites: SuiteFlags, base_name: []cons
     }
 
     // Compact summary of any additional suites run (mixed, sweep, offered, edge).
-    if (suites.mixed or suites.sweep or suites.workers or suites.offered or suites.edge or suites.json or suites.traffic or suites.app or suites.startup) {
+    if (suites.mixed or suites.sweep or suites.workers or suites.offered or suites.rates or suites.edge or suites.json or suites.traffic or suites.app or suites.startup) {
         common.logStderr(io, "\n### Additional suites summary\n\n", .{});
         common.logStderr(io, "| Workload | Phase | {s} RPS -> cand | {s} CPU us/req -> cand | {s} p99 us -> cand | cand RSS KiB | Status |\n", .{ base_name, base_name, base_name });
         common.logStderr(io, "| --- | --- | ---: | ---: | ---: | ---: | --- |\n", .{});
@@ -2293,6 +2414,7 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
     var cfg = Config{};
     var has_worker_limit = false;
     var has_scheduler = false;
+    var has_rate = false;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--httpz-bin")) {
             cfg.httpz_bin = try nextArg(&args, arg);
@@ -2366,7 +2488,14 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
         } else if (std.mem.eql(u8, arg, "--suite")) {
             cfg.suite_spec = try nextArg(&args, arg);
         } else if (std.mem.eql(u8, arg, "--rate")) {
+            has_rate = true;
             cfg.offered_rate = try std.fmt.parseInt(u64, try nextArg(&args, arg), 10);
+        } else if (std.mem.eql(u8, arg, "--rates")) {
+            if (cfg.rates != null) return error.InvalidArgument;
+            cfg.rates = try nextArg(&args, arg);
+        } else if (std.mem.eql(u8, arg, "--capacity-rps")) {
+            if (cfg.capacity_rps != null) return error.InvalidArgument;
+            cfg.capacity_rps = std.fmt.parseUnsigned(u64, try nextArg(&args, arg), 10) catch return error.InvalidArgument;
         } else if (std.mem.eql(u8, arg, "--offered-clients")) {
             cfg.offered_clients = try std.fmt.parseInt(usize, try nextArg(&args, arg), 10);
         } else if (std.mem.eql(u8, arg, "--active-clients")) {
@@ -2411,8 +2540,14 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
 
     if (cfg.pairs == 0 or cfg.pairs > 1000 or cfg.offered_clients == 0 or cfg.offered_clients > 1024 or
         cfg.duration_ms > 86_400_000 or cfg.stream_duration_ms > 86_400_000 or
-        !(suites.workers or suites.json or suites.traffic or suites.app or suites.core or suites.idle or suites.sweep or suites.mixed or suites.offered or suites.edge or suites.startup or suites.streaming or suites.uploads or suites.downloads))
+        !(suites.rates or suites.workers or suites.json or suites.traffic or suites.app or suites.core or suites.idle or suites.sweep or suites.mixed or suites.offered or suites.edge or suites.startup or suites.streaming or suites.uploads or suites.downloads))
         return error.InvalidArgument;
+    if (!suites.rates and (cfg.rates != null or cfg.capacity_rps != null)) return error.InvalidArgument;
+    if (suites.rates and has_rate and !suites.offered) return error.InvalidArgument;
+    const rate_grid = if (suites.rates) RateSweep.parse(cfg) catch {
+        common.logStderr(io, "--suite rates requires --rates (1 to 16 distinct positive integers) or --capacity-rps (at least 10)\n", .{});
+        return error.InvalidArgument;
+    } else RateSweep{};
     if (cfg.active_clients) |n| {
         if (n == 0 or n > 512 or !(suites.workers or suites.json or suites.traffic or suites.app)) return error.InvalidArgument;
     }
@@ -2546,6 +2681,7 @@ pub fn run(init: std.process.Init, subcommand: bool) !void {
             if (suites.workers) worker_grid.run(&driver, target, pair_id);
             if (suites.mixed) runMixedSuiteForTarget(&driver, target, pair_id);
             if (suites.offered) runOfferedSuiteForTarget(&driver, target, pair_id);
+            if (suites.rates) rate_grid.run(&driver, target, pair_id);
             if (suites.startup or suites.edge) runStartup(&driver, target, pair_id);
             if (suites.edge) runEdgeSuiteForTarget(&driver, target, pair_id);
             if (suites.streaming or suites.downloads) runStreamingDownloads(&driver, target, pair_id);

@@ -305,6 +305,48 @@ at 128. Timed sweeps honor the full requested duration outside quick
 mode. Workers start behind a shared gate and each phase retains at most
 one million latency samples per metric. Counts include every request.
 
+### Compare servers under the same offered load
+
+```sh
+"$bench" bench --candidate-bin "$fixtures/fixture-server" \
+  --httpz-bin "$fixtures/fixture-httpz" --candidate-scheduler epoll \
+  --suite rates --offered-clients 128 --rates 5000,10000,20000 \
+  --duration-ms 2000 --pairs 6 --order randomized --idle-ms 5000 > rates.ndjson
+"$bench" report rates.ndjson --html rates.html
+"$bench" check rates.ndjson --strict
+```
+
+The `rates` suite sends checked keep-alive JSON requests to a fresh fixture
+at each rate. Supply up to 16 distinct integer rates (requests/s) or replace
+`--rates` with `--capacity-rps N`. Measure N first with `--suite json` on a
+reference server using the same CPU placement and client count. The
+capacity sweep uses 25%, 50%, 75%, 90%, 100% and 110% of N, rounded down.
+Use N of at least 10. Each rate must be between 1 and one billion. Every target
+receives the same absolute rates. The starting rate rotates between pairs.
+Use `--suite offered --rate N` for a single rate with a separate churn trial.
+
+Each `rate_json/rps_N` phase records three latency distributions for the
+same successful requests. Each client can have one request in flight.
+
+- `latency_us` runs from scheduled arrival through the response. The p99
+  comparison uses this value.
+- `schedule_delay_us` measures how late the attempt began. It can include
+  client scheduling delays and time waiting on an earlier response.
+- `request_latency_us` runs from the actual attempt through the response,
+  including a fresh connection when needed.
+
+Do not add the p99 values. They can come from different requests.
+`scheduled_requests` counts planned arrivals and `attempts` counts actual
+starts, including failed attempts. `missed_arrivals` counts the difference.
+Any missed arrival or failed request fails the phase. A sweep continues
+through all rates and retains partial results even if a high rate fails.
+The `check` and `report` commands flag the first rate where the median
+request p99 reaches twice its value at the lowest rate for that build.
+This diagnostic needs at least two runs and 101 observations per run at
+each rate up to that point. It stops at an incomplete or generator-limited
+rate. Inspect the scheduling delay before attributing a slowdown to the
+server.
+
 ### Measure startup
 
 ```sh

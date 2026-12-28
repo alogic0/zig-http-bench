@@ -5,6 +5,7 @@ const common = @import("common.zig");
 
 test {
     _ = @import("runner.zig");
+    _ = @import("rollout.zig");
     _ = @import("host.zig");
     _ = @import("worker.zig");
     _ = @import("app.zig");
@@ -326,4 +327,123 @@ test "startup validates sample bounds and preserves both phases on spawn failure
     try t.expectEqual(4, std.mem.count(u8, rows, "\"idle_timeout_ms\":2000"));
     try tmp.dir.writeFile(t.io, .{ .sub_path = "startup.ndjson", .data = rows });
     _ = try invoke(a, tmp.dir, &.{ cli, "check", "startup.ndjson" }, 1);
+}
+
+// Hold the first request until a second connection arrives. A serial polling
+// loop would miss this overlap and time out. Touch the caller's stop marker
+// before releasing the slow response to check draining on completion.
+fn serveRollout(listener: *Io.net.Server, dir: Io.Dir) !void {
+    var streams: [2]Io.net.Stream = undefined;
+    var accepted: usize = 0;
+    defer for (streams[0..accepted]) |s| s.close(t.io);
+    for (&streams) |*s| {
+        s.* = try listener.accept(t.io);
+        accepted += 1;
+        var buffer: [2048]u8 = undefined;
+        var reader = s.reader(t.io, &buffer);
+        var writer = s.writer(t.io, &.{});
+        var server = std.http.Server.init(&reader.interface, &writer.interface);
+        const request = try server.receiveHead();
+        try t.expectEqual(.GET, request.head.method);
+        try t.expectEqualStrings("/health?secret-test-token", request.head.target);
+        try t.expect(!request.head.keep_alive);
+        var headers = request.iterateHeaders();
+        var matched = false;
+        while (headers.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "host")) matched = std.mem.eql(u8, h.value, "web.example.test:8081");
+        }
+        try t.expect(matched);
+    }
+    try dir.writeFile(t.io, .{ .sub_path = "stop", .data = "" });
+    for ([_]usize{ 1, 0 }) |i| {
+        if (i == 0) try t.io.sleep(.fromMilliseconds(130), .awake);
+        var writer = streams[i].writer(t.io, &.{});
+        try writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        try writer.interface.flush();
+    }
+}
+
+test "rollout overlaps a spike, drains the final request and checks offline results" {
+    const rollout = @import("rollout.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const cli = try Io.Dir.cwd().realPathFileAlloc(t.io, @import("bins").cli, a);
+    var server = try (Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(t.io, .{});
+    defer server.deinit(t.io);
+    var future = try t.io.concurrent(serveRollout, .{ &server, tmp.dir });
+    defer future.cancel(t.io) catch {};
+    const url = try a.print("http://127.0.0.1:{d}/health?secret-test-token", .{server.socket.address.getPort()});
+    const result = try invoke(a, tmp.dir, &.{
+        cli,                "rollout", "--url",         url,    "--host",       "web.example.test:8081", "--expect-body", "ok",
+        "--interval-ms",    "250",     "--duration-ms", "4000", "--timeout-ms", "1600",                  "--stop-file",   "stop",
+        "--max-latency-ms", "200",
+    }, 3);
+    try future.await(t.io);
+    var lines = std.mem.tokenizeScalar(u8, result, '\n');
+    const fast = lines.next().?;
+    const slow = lines.next().?;
+    const first = try std.json.parseFromSliceLeaky(rollout.Sample, a, fast, .{});
+    const second = try std.json.parseFromSliceLeaky(rollout.Sample, a, slow, .{});
+    try t.expect(first.ok and first.index == 1 and !first.spike);
+    try t.expect(second.ok and second.index == 0 and second.spike);
+    try t.expect(second.elapsed_ms > 200 and second.status == 200);
+    const final = lines.next().?;
+    const summary = try std.json.parseFromSliceLeaky(rollout.Summary, a, final, .{});
+    try t.expect(!summary.passed and summary.stop_reason == .stop_file);
+    try t.expectEqual(1, summary.spikes);
+    try t.expectEqual(0, summary.failures);
+    try t.expectEqual(0, summary.missed_arrivals);
+    try t.expectEqual(2, summary.samples);
+    try t.expect(lines.next() == null);
+    const path = "rollout.ndjson";
+    const check = [_][]const u8{ cli, "check", path };
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = result });
+    _ = try invoke(a, tmp.dir, &check, 3);
+    _ = try invoke(a, tmp.dir, &.{ cli, "report", path, "--html", "rollout.html" }, 0);
+    const html = try tmp.dir.readFileAlloc(t.io, "rollout.html", a, .limited(1024 * 1024));
+    try t.expect(std.mem.indexOf(u8, html, "Latency spikes") != null);
+    try t.expect(std.mem.indexOf(u8, html, try a.print("{d}", .{second.started_ms})) != null);
+    // Truncated, omitted and duplicate records must not replay successfully.
+    for ([_][]const u8{
+        fast,
+        try a.print("{s}\n{s}", .{ fast, final }),
+        try a.print("{s}\n{s}\n{s}", .{ slow, slow, final }),
+        try a.print("{s}\n{s}", .{ result, final }),
+    }) |damaged| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = damaged });
+        _ = try invoke(a, tmp.dir, &check, 1);
+    }
+    _ = try invoke(a, tmp.dir, &.{ cli, "rollout", "--url", url, "--stop-file", "stop" }, 2);
+}
+
+test "rollout CLI enforces request checks, failure budgets and the stop deadline" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const cli = try Io.Dir.cwd().realPathFileAlloc(t.io, @import("bins").cli, a);
+    var server = try (Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(t.io, .{});
+    defer server.deinit(t.io);
+    var future = try t.io.concurrent(serve, .{&server});
+    defer future.cancel(t.io);
+    const url = try a.print("http://127.0.0.1:{d}/test", .{server.socket.address.getPort()});
+    const base = [_][]const u8{ cli, "rollout", "--url", url, "--duration-ms", "55" };
+    const good = base ++ .{ "--expect-status", "404", "--expect-body", "missing" };
+    const ok = try invoke(a, tmp.dir, &good, 0);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "ok.ndjson", .data = ok });
+    _ = try invoke(a, tmp.dir, &.{ cli, "check", "ok.ndjson" }, 0);
+    const deadline = try invoke(a, tmp.dir, &(good ++ .{ "--stop-file", "absent" }), 3);
+    try t.expect(std.mem.indexOf(u8, deadline, "\"stop_reason\":\"deadline\"") != null);
+    const failed = try invoke(a, tmp.dir, &base, 3);
+    try t.expect(std.mem.indexOf(u8, failed, "\"failure\":\"status\"") != null);
+    const permitted = try invoke(a, tmp.dir, &(base ++ .{ "--expect-status", "404", "--expect-body", "bad", "--max-failures", "1" }), 0);
+    try t.expect(std.mem.indexOf(u8, permitted, "\"failure\":\"body\"") != null);
+    _ = try invoke(a, tmp.dir, &(base ++ .{ "--max-spikes", "-1" }), 2);
+    _ = try invoke(a, tmp.dir, &(base ++ .{ "--interval-ms", "0" }), 2);
+    _ = try invoke(a, tmp.dir, &(base ++ .{ "--duration-ms", "20" }), 2);
+    _ = try invoke(a, tmp.dir, &(base ++ .{ "--host", "x\r\nX-Extra: secret-test-token" }), 2);
 }

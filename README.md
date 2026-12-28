@@ -27,11 +27,53 @@ bench=zig-out/bin/zig-http-bench
 "$bench" report health.ndjson --html health.html
 ```
 
-`run`, `compare`, `bench` and `soak` write one JSON object per line to
+`run`, `rollout`, `compare`, `bench` and `soak` write one JSON object per line to
 stdout. Keep stderr separate for progress and errors. Use one file per run.
 The self-contained report opens in a browser without a web server, scripts
 from the network or uploaded data. It includes median ratios, intervals,
 filters, phase details and soak results. Failed runs remain inspectable.
+
+## Watch a deployment
+
+Use `rollout` to catch a single slow response, including an HTTP 200 after
+an ingress retry. Run this against an authorized HTTP test endpoint. This
+example sends four GETs per second for two minutes.
+
+```sh
+"$bench" rollout --url http://127.0.0.1:8080/api/healthz \
+  --host app.example.test --duration-ms 120000 --interval-ms 250 \
+  --timeout-ms 8000 --max-latency-ms 1000 --max-failures 0 --max-spikes 0 \
+  > rollout.ndjson
+"$bench" check rollout.ndjson
+"$bench" report rollout.ndjson --html rollout.html
+jqz --ndjson 'where(.record_type=="rollout_sample") | where(.ok==false or .spike)' rollout.ndjson
+```
+
+Omit `--host` for the URL's own authority. To cover an upgrade and rollback
+of variable length, add `--stop-file PATH` and give `--duration-ms` enough
+time for both. Choose a fresh path per run. Wait for a successful sample,
+perform the changes, create the file after stabilization, and wait for the
+process to exit. An existing marker is a usage error. With this option,
+reaching the duration before seeing the marker fails the run.
+
+The default is one GET per second for 60 seconds. Each GET uses a new
+connection with an 8-second timeout covering connect and response. Use
+`--expect-status` (default 200) and optionally `--expect-body` for exact
+checks. The clock schedules starts independently of response time. Late
+slots and arrivals above the 64 in-flight limit count as missed. The
+generator finishes outstanding requests before emitting the summary.
+
+Each `rollout_sample` record flushes on completion. Use zero-based `index`
+for scheduled order and `started_ms` (Unix time) to correlate logs.
+`elapsed_ms` rounds up to the next whole millisecond. `ok` covers the
+HTTP exchange and the configured checks. `failure` identifies the stage.
+`spike` is true for any elapsed time above `--max-latency-ms` (default
+1000), even when the response succeeds. A slow failure counts in both
+totals. The final `rollout_summary` contains the limits, counts, peak,
+`missed_arrivals`, `stop_reason`, and `passed`. Exit 3 means a missed
+arrival, unmet stop condition, no observations, or more failures or spikes
+than allowed. Both allowances default to zero. The offline `check` command
+recomputes the verdict and rejects truncated or inconsistent results.
 
 ## Compare two live services
 
@@ -192,7 +234,7 @@ thresholds. A check assesses only the scenarios present in the input.
 | 0 | Passed, or inconclusive without `--strict` |
 | 1 | Failed request or soak, missing data, invalid results or operational error |
 | 2 | CLI usage error |
-| 3 | Regression |
+| 3 | Regression or failed rollout limits |
 | 4 | Inconclusive comparison under `--strict` |
 
 ### Historical regression report

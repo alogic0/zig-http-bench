@@ -227,7 +227,7 @@ const Flag = enum {
     @"no-keep-alive",
 };
 
-fn number(comptime T: type, value: Text, comptime invalid: anyerror) !T {
+pub fn number(comptime T: type, value: Text, comptime invalid: anyerror) !T {
     for (value) |c| if (!std.ascii.isDigit(c)) return invalid;
     return std.fmt.parseUnsigned(T, value, 10) catch invalid;
 }
@@ -433,7 +433,7 @@ fn validTarget(value: Text) bool {
     return true;
 }
 
-fn validateUrl(url: Text) !void {
+pub fn validateUrl(url: Text) !void {
     if (!std.ascii.startsWithIgnoreCase(url, "http://")) return error.HttpOnly;
     if (url.len > max_target) return error.InvalidUrl;
     const uri = std.Uri.parse(url) catch return error.InvalidUrl;

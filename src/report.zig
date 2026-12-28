@@ -2,6 +2,7 @@
 //! A failed or truncated run stays inspectable, even when it cannot pass a gate.
 const std = @import("std");
 const common = @import("common.zig");
+const rollout = @import("rollout.zig");
 const downloads = @import("download.zig");
 const startup = @import("startup.zig");
 const host = @import("host.zig");
@@ -472,6 +473,8 @@ const TimingRecord = struct {
 };
 
 const Data = struct {
+    probes: std.ArrayList(rollout.Sample) = .empty,
+    rollout_summary: ?rollout.Summary = null,
     rates: std.ArrayList(RateRow) = .empty,
     timings: std.ArrayList(TimingRecord) = .empty,
     phases: std.ArrayList(Phase) = .empty,
@@ -548,7 +551,12 @@ const Data = struct {
         const opts = std.json.ParseOptions{ .ignore_unknown_fields = true };
         const header = try std.json.parseFromSliceLeaky(struct { record_type: Text }, a, line, opts);
         const kind = header.record_type;
-        if (eq(kind, "phase")) {
+        if (d.rollout_summary != null) return error.InvalidRecord;
+        if (eq(kind, "rollout_sample")) {
+            try d.probes.append(a, try std.json.parseFromSliceLeaky(rollout.Sample, a, line, opts));
+        } else if (eq(kind, "rollout_summary")) {
+            d.rollout_summary = try std.json.parseFromSliceLeaky(rollout.Summary, a, line, opts);
+        } else if (eq(kind, "phase")) {
             try d.addPhase(a, try std.json.parseFromSliceLeaky(Phase, a, line, opts));
         } else if (eq(kind, "summary")) {
             const s = try std.json.parseFromSliceLeaky(Summary, a, line, opts);
@@ -691,7 +699,16 @@ const Data = struct {
                 if (d.invalid_line == 0) d.invalid_line = number_line;
             };
         }
-        if (d.phases.items.len == 0 and d.cycles.items.len == 0 and d.comparisons.items.len == 0 and d.soak == null)
+        const other_run = d.phases.items.len != 0 or d.cycles.items.len != 0 or d.comparisons.items.len != 0 or d.soak != null;
+        if (d.probes.items.len != 0 or d.rollout_summary != null) {
+            if (other_run or d.timings.items.len != 0 or d.rollout_summary == null or
+                !d.rollout_summary.?.consistent(d.probes.items))
+            {
+                d.gap = "Incomplete or inconsistent rollout";
+            } else if (!d.rollout_summary.?.passed) d.regressions += 1;
+            return d;
+        }
+        if (!other_run)
             return if (d.invalid_line > 0) error.InvalidRecord else error.EmptyInput;
         if (d.cycles.items.len > 0 or d.soak != null) {
             if (d.soak == null or d.cycles.items.len == 0 or d.soak.?.cycles_completed != d.cycles.items.len)
@@ -791,6 +808,13 @@ pub fn check(io: Io, gpa: Allocator, args: []const Text) !void {
     }
     if (data.invalid_line != 0) try w.print("Invalid NDJSON record on line {d}\n", .{data.invalid_line});
     if (data.gap) |reason| try w.print("{s}\n", .{reason});
+    if (data.rollout_summary) |s| {
+        try w.print("{s} — {d} rollout samples, {d} failures, {d} spikes above {d} ms, maximum {d} ms, {d} missed, stop {s}\n", .{
+            data.verdict().label(), data.probes.items.len, s.failures, s.spikes, s.max_latency_ms, s.max_elapsed_ms, s.missed_arrivals, @tagName(s.stop_reason),
+        });
+        try w.flush();
+        return data.enforce(limits.strict);
+    }
     for (data.rates.items) |row| {
         try w.print("{s} offered {d} req/s, achieved {d:.0}, p99 µs scheduled {d:.1}, delay {d:.1}, request {d:.1}, missed {d} · {s}\n", .{
             row.build, row.rate, row.achieved, row.scheduled, row.delay, row.request, row.missed, row.status,
@@ -1072,6 +1096,29 @@ fn renderPhases(w: *Writer, d: *const Data, collapse: bool) !void {
     try w.writeAll(if (collapse) "</details>" else "</section>");
 }
 
+fn renderRollout(w: *Writer, d: *const Data) !void {
+    try w.writeAll("<section><h2>Latency spikes and failed requests</h2>");
+    if (d.rollout_summary) |s| {
+        try w.print("<p>One GET every {d} ms · {d} ms timeout · {d} missed · stop {s}</p>", .{ s.interval_ms, s.timeout_ms, s.missed_arrivals, @tagName(s.stop_reason) });
+        try w.print("<p>Allowed up to {d} requests above {d} ms and {d} failed requests.</p>", .{ s.max_spikes, s.max_latency_ms, s.max_failures });
+    }
+    var shown: usize = 0;
+    for (d.probes.items) |p| {
+        if (!p.spike and p.ok) continue;
+        if (shown == 0) try w.writeAll(
+            \\<div class="table" tabindex="0" role="region" aria-label="Rollout anomalies"><table><thead>
+            \\<tr><th>Index</th><th>Start · Unix ms</th><th>Elapsed · ms</th><th>Status</th><th>Spike</th><th>Failure</th></tr></thead><tbody>
+        );
+        if (shown == 100) break;
+        shown += 1;
+        try w.print("<tr><th scope='row'>{d}</th><td>{d}</td><td>{d}</td><td>", .{ p.index, p.started_ms, p.elapsed_ms });
+        if (p.status) |code| try w.print("{d}", .{code}) else try w.writeAll("—");
+        try w.print("</td><td>{s}</td><td>{s}</td></tr>", .{ if (p.spike) "Yes" else "No", if (p.failure) |f| @tagName(f) else "—" });
+    }
+    if (shown == 0) try w.writeAll("<p>No anomalies recorded.</p>") else try w.writeAll("</tbody></table></div><p>Up to 100 observations shown. See the NDJSON for all samples.</p>");
+    try w.writeAll("</section>");
+}
+
 fn renderSoak(w: *Writer, d: *const Data) !void {
     try w.writeAll("<section><div class='bar'><div><h2>Recovery after each cycle</h2>");
     if (d.soak) |s| {
@@ -1142,12 +1189,13 @@ fn render(w: *Writer, d: *const Data) !void {
     const comparison = d.pairedRun();
     const has_phases = d.phases.items.len != 0;
     const has_soak = d.soak != null or d.cycles.items.len > 0;
-    const title: Text = if (comparison) "Performance comparison" else if (has_phases) "HTTP performance" else "Soak &amp; recovery";
+    const has_rollout = d.rollout_summary != null or d.probes.items.len > 0;
+    const title: Text = if (has_rollout) "Rollout monitoring" else if (comparison) "Performance comparison" else if (has_phases) "HTTP performance" else "Soak &amp; recovery";
     try w.print("<div class='eyebrow'>Benchmark results</div><div class='heading'><h1>{s}</h1>", .{title});
     try pill(w, d.verdict());
     try w.writeAll("</div><p class='id'>");
-    const revision = if (has_phases) d.phases.items[0].revision else if (d.soak) |s| s.revision else "";
-    const version = if (has_phases) d.phases.items[0].zig_version else if (d.soak) |s| s.zig_version else "";
+    const revision = if (has_phases) d.phases.items[0].revision else if (d.soak) |s| s.revision else if (d.rollout_summary) |s| s.revision else "";
+    const version = if (has_phases) d.phases.items[0].zig_version else if (d.soak) |s| s.zig_version else if (d.rollout_summary) |s| s.zig_version else "";
     if (version.len > 0) {
         try w.writeAll("Zig ");
         try escape(w, version);
@@ -1171,6 +1219,14 @@ fn render(w: *Writer, d: *const Data) !void {
     if (d.gap) |reason| try w.print("<div class='alert incomplete'>{s}. The run cannot establish a comparison.</div>", .{reason});
     if (d.failed_phases > 0) try w.print("<div class='alert failed'>{d} failed phases. See individual measurements for error counts by stage.</div>", .{d.failed_phases});
     try w.writeAll("<dl>");
+    if (has_rollout) {
+        try stat(w, "Samples", d.probes.items.len, "");
+        if (d.rollout_summary) |s| {
+            try stat(w, "Failures", s.failures, if (s.failures <= s.max_failures) "pass" else "failed");
+            try stat(w, "Latency spikes", s.spikes, if (s.spikes <= s.max_spikes) "pass" else "failed");
+            try stat(w, "Peak latency · ms", s.max_elapsed_ms, "");
+        }
+    }
     if (comparison) {
         try stat(w, "Passed", d.passes, "pass");
         try stat(w, "Inconclusive", d.uncertain, "inconclusive");
@@ -1194,6 +1250,7 @@ fn render(w: *Writer, d: *const Data) !void {
         try comparisonRows(w, d);
         try comparisonEnd(w);
     }
+    if (has_rollout) try renderRollout(w, d);
     if (has_soak) try renderSoak(w, d);
     try renderRates(w, d.rates.items);
     try renderTimings(w, d.timings.items);

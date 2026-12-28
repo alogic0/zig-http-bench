@@ -9,6 +9,7 @@ const help =
     \\zig-http-bench  HTTP/1.1 benchmarks for Linux
     \\
     \\  run      --url http://HOST[:PORT][/PATH] [--baseline URL] [--scenario FILE]
+    \\  rollout  --url http://HOST[:PORT][/PATH] [--stop-file FILE] [--max-latency-ms N]
     \\  compare  BEFORE.ndjson AFTER.ndjson
     \\  history  FIRST.ndjson SECOND.ndjson [...] --html HISTORY.html
     \\  report   RESULTS.ndjson --html REPORT.html
@@ -26,6 +27,7 @@ const help =
 
 fn commandHelp(cmd: Text) !Text {
     if (eq(cmd, "run")) return scenario.help;
+    if (eq(cmd, "rollout")) return @import("rollout.zig").help;
     if (eq(cmd, "compare")) return
     \\zig-http-bench compare BEFORE.ndjson AFTER.ndjson > comparison.ndjson
     \\Pair two single-target runs by scenario and repetition, in file order.
@@ -43,6 +45,7 @@ fn commandHelp(cmd: Text) !Text {
     \\  --release-goals     Apply the 0.5.0 JSON, mixed and high concurrency goals vs httpz
     \\  --strict            Fail on inconclusive comparisons too
     \\Single-target runs are checked for correctness. Paired runs use 95% intervals.
+    \\Rollout checks replay the saved latency and failure limits.
     \\
     ;
     if (eq(cmd, "history")) return
@@ -52,7 +55,7 @@ fn commandHelp(cmd: Text) !Text {
     ;
     if (eq(cmd, "report")) return
     \\zig-http-bench report RESULTS.ndjson --html REPORT.html
-    \\Create a self-contained offline HTML report from a run, bench or soak file.
+    \\Create a self-contained offline HTML report from a run, rollout, bench or soak file.
     \\
     ;
     if (eq(cmd, "bench")) return
@@ -125,6 +128,7 @@ fn dispatch(init: std.process.Init) !void {
         };
         return runner.run(io, init.gpa, cfg);
     }
+    if (eq(cmd, "rollout")) return @import("rollout.zig").run(io, init.gpa, args);
     if (eq(cmd, "compare")) return @import("compare.zig").run(io, init.gpa, args);
     if (eq(cmd, "history")) return report.history(io, init.gpa, args);
     if (eq(cmd, "report")) return report.run(io, init.gpa, args);
